@@ -707,7 +707,11 @@ public class IPPeer implements Peer {
             return true;
         }
 
-        if (!(other instanceof Peer)) {
+        // Only another IPPeer can be the same peer. A ReticulumPeer has no socket address
+        // (toSocketAddress() is null), and comparing one used to throw an NPE in
+        // Peer.addressEquals: in test-23b that escaped Synchronizer.comparePeers's
+        // peers.remove(peer) and killed the Synchronizer thread on s3cc.
+        if (!(other instanceof IPPeer)) {
             return false;
         }
 

@@ -815,7 +815,7 @@ public class Controller extends Thread {
                     }
 
 					InetSocketAddress finalResolvedAddress = resolvedAddress;
-					Peer targetPeer = seeds.stream().filter(peer -> peer.getResolvedAddress().equals(finalResolvedAddress)).findFirst().orElse(null);
+					Peer targetPeer = seeds.stream().filter(peer -> finalResolvedAddress.equals(peer.getResolvedAddress())).findFirst().orElse(null);
 					Synchronizer.SynchronizationResult syncResult;
 
 					try {
@@ -964,6 +964,10 @@ public class Controller extends Thread {
 						NetworkData.getInstance().prunePeers();
 					} catch (DataException e) {
 						LOGGER.warn(String.format("Repository issue when trying to prune peers: %s", e.getMessage()));
+					} catch (RuntimeException e) {
+						// This loop only catches InterruptedException outside, so an exception here
+						// killed the "Qortal" thread (test-23a/b: NPE in isFixedPeer on every node).
+						LOGGER.error("Unexpected exception pruning peers", e);
 					}
 					
 					// Check worker pool health to detect critical thread issues

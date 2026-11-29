@@ -155,7 +155,17 @@ public class Synchronizer extends Thread {
 
 				if (requestSync) {
 					requestSync = false;
-					boolean success = Synchronizer.getInstance().potentiallySynchronize();
+					boolean success;
+					try {
+						success = Synchronizer.getInstance().potentiallySynchronize();
+					} catch (InterruptedException e) {
+						throw e;
+					} catch (Exception e) {
+						// One failed round must not end the thread: the catch used to sit outside
+						// the loop, so a single NPE (test-23b, s3cc) stopped all syncing until restart.
+						LOGGER.error("Sync attempt failed, will retry: {}", e.getMessage(), e);
+						success = false;
+					}
 					if (!success) {
 						// Something went wrong, so try again next time
 						requestSync = true;
@@ -168,8 +178,6 @@ public class Synchronizer extends Thread {
 			// Clear interrupted flag so we can shutdown trim threads
 			Thread.interrupted();
 			// Fall-through to exit
-		} catch (Exception e) {
-			LOGGER.error(e.getMessage(), e);
 		}
 	}
 

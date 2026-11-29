@@ -1081,8 +1081,12 @@ public class Network {
     private final Predicate<PeerData> isResolvedAsConnectedPeer = peerData -> {
         try {
             InetSocketAddress resolvedSocketAddress = peerData.getAddress().toSocketAddress();
+            if (resolvedSocketAddress == null) {
+                // Reticulum address: not something we can dial over IP
+                return true;
+            }
             return this.getImmutableConnectedPeers().stream()
-                    .anyMatch(peer -> peer.getResolvedAddress().equals(resolvedSocketAddress));
+                    .anyMatch(peer -> resolvedSocketAddress.equals(peer.getResolvedAddress())); // null for Reticulum peers
         } catch (UnknownHostException e) {
             // Can't resolve - no point even trying to connect
             return true;
@@ -1441,6 +1445,10 @@ public class Network {
     }
 
     public boolean ipNotInFixedList(PeerAddress address, List<String> fixedNetwork) {
+        // Reticulum addresses have no host (getHost() is null) and are never in the fixed list
+        if (address == null || address.getHost() == null) {
+            return true;
+        }
         for (String ipAddress : fixedNetwork) {
             String[] bits = ipAddress.split(":");
             if (bits.length >= 1 && bits.length <= 2 && address.getHost().equals(bits[0])) {
@@ -1907,9 +1915,10 @@ public class Network {
 
         // Find (ip) peers that have reached their maximum connection age, and disconnect them
         List<Peer> peersToDisconnect = this.getImmutableConnectedPeers().stream()
+                .filter(peer -> peer.getPeerMetaType() == PeerMetaType.IP)
                 .filter(peer -> !peer.isSyncInProgress())
-			          .filter(peer -> !isFixedPeer(peer.getPeerData().getAddress()))
-                .filter(peer -> peer.hasReachedMaxConnectionAge() && peer.getPeerMetaType() == PeerMetaType.IP)
+                .filter(peer -> !isFixedPeer(peer.getPeerData().getAddress()))
+                .filter(Peer::hasReachedMaxConnectionAge)
                 .collect(Collectors.toList());
 
         if (peersToDisconnect != null && !peersToDisconnect.isEmpty()) {
