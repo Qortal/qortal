@@ -176,6 +176,13 @@ public class ReticulumPeer implements Peer {
     private Map<Integer, BlockingQueue<Message>> replyQueues;
     private UUID peerConnectionId = UUID.randomUUID();
     private LinkedBlockingQueue<Message> pendingMessages;
+    // Receive reassembly (see parseRxMessages); guarded by rxLock
+    private final Object rxLock = new Object();
+    private byte[] rxPending = new byte[0];
+    private int rxPendingLength = 0;
+    private int rxFramingErrors = 0;
+    // Serialises writes so two messages' segments cannot interleave on the stream
+    private final Object txLock = new Object();
     private boolean syncInProgress = false;
     private final Object peerInfoLock = new Object();
     private PeerData peerData;
@@ -821,127 +828,173 @@ public class ReticulumPeer implements Peer {
      * :param readyBytes: The number of bytes ready to read
      */
     public void peerBufferReady(Integer readyBytes) {
-        // Capture peerBuffer locally — shutdownChannel() can null it from another thread
-        // (listener threads are started asynchronously by handleMessage() → new Thread(...))
-        var buf = this.peerBuffer;
-        if (buf == null) return;
-        // get the message data
-        byte[] data;
-        try {
-            data = buf.read(readyBytes);
-        } catch (IllegalArgumentException e) {
-            // Library bug: RawChannelReader.read() computes a negative-length array slice
-            // (seen as "N > 0" from Arrays.copyOfRange). Mark for removal so prunePeers()
-            // removes this peer from getActiveImmutableLinkedPeers() — otherwise the
-            // Synchronizer keeps trying to use the dead buffer and the chain falls behind.
-            shutdownChannel();
-            this.deleteMe = true; // safety net if pool is full/shutting down
-            if (RNS.getInstance().markPeerForImmediateRemoval(this)) {
-                log.warn("peerBufferReady: read error for {} ({}), marking for immediate removal",
-                        remoteLogId(), e.getMessage());
+        // Ready callbacks run on a shared notifier pool, so two of them can run at once for the
+        // same peer. Drain and parse under one lock so bytes are appended, and messages
+        // dispatched, in stream order.
+        synchronized (this.rxLock) {
+            // Capture peerBuffer locally — shutdownChannel() can null it from another thread
+            var buf = this.peerBuffer;
+            if (buf == null) return;
+            byte[] data;
+            try {
+                // Take everything buffered, not just the callback's snapshot: a later callback
+                // then finds nothing left and returns, instead of reading out of order.
+                data = buf.read(Integer.MAX_VALUE);
+            } catch (IllegalArgumentException e) {
+                // Library bug: RawChannelReader.read() computes a negative-length array slice
+                // (seen as "N > 0" from Arrays.copyOfRange). Mark for removal so prunePeers()
+                // removes this peer from getActiveImmutableLinkedPeers() — otherwise the
+                // Synchronizer keeps trying to use the dead buffer and the chain falls behind.
+                shutdownChannel();
+                this.deleteMe = true; // safety net if pool is full/shutting down
+                if (RNS.getInstance().markPeerForImmediateRemoval(this)) {
+                    log.warn("peerBufferReady: read error for {} ({}), marking for immediate removal",
+                            remoteLogId(), e.getMessage());
+                }
+                return;
             }
+            if (data.length == 0) return;
+            this.lastAccessTimestamp = Instant.now();
+            appendRx(data);
+            parseRxMessages();
+        }
+    }
+
+    /**
+     * Upper bound for a partially received message held in {@link #rxPending}: Qortal's own
+     * maximum message size plus the header. Anything beyond that cannot be one valid message.
+     */
+    private static final int MAX_RX_PENDING = 10 * 1024 * 1024 + 64;
+
+    /** Caller holds {@link #rxLock}. */
+    private void appendRx(byte[] data) {
+        if (this.rxPendingLength + data.length > MAX_RX_PENDING) {
+            log.info("peerBufferReady - discarding {} unparsed bytes from {} (over the {} byte limit)",
+                    this.rxPendingLength + data.length, remoteLogId(), MAX_RX_PENDING);
+            this.rxPending = new byte[0];
+            this.rxPendingLength = 0;
             return;
         }
-        ByteBuffer bb = ByteBuffer.wrap(data);
-        //log.info("data length: {}, MAGIC: {}, data: {}, ByteBuffer: {}", data.length, this.messageMagic, data, bb);
-        //log.info("data length: {}, MAGIC: {}, ByteBuffer: {}", data.length, this.messageMagic, bb);
-        //log.trace("peerBufferReady - data bytes: {}", data.length);
-        this.lastAccessTimestamp = Instant.now();
+        if (this.rxPendingLength + data.length > this.rxPending.length) {
+            this.rxPending = Arrays.copyOf(this.rxPending,
+                    Math.max(this.rxPendingLength + data.length, this.rxPending.length * 2));
+        }
+        System.arraycopy(data, 0, this.rxPending, this.rxPendingLength, data.length);
+        this.rxPendingLength += data.length;
+    }
 
-        //if (ByteBuffer.wrap(data, 0, emptyBuffer.length).equals(ByteBuffer.wrap(emptyBuffer, 0, emptyBuffer.length))) {
-        //    log.info("peerBufferReady - empty buffer detected (length: {})", data.length);
-        //}
-        //else {
-        //if (Arrays.equals(SEQ_REQUEST_CONFIRM_ID, Arrays.copyOfRange(data, 0, SEQ_REQUEST_CONFIRM_ID.length))) {
-        //    // a non-initiator peer requested to confirm sending of a packet
-        //    var messageId = subarray(data, SEQ_REQUEST_CONFIRM_ID.length + 1, data.length);
-        //    log.info("received request to confirm message id, id: {}", messageId);
-        //    var confirmData = concatArrays(SEQ_RESPONSE_CONFIRM_ID, "::",data.getBytes(UTF_8), messageId.getBytes(UTF_8));
-        //    this.peerBuffer.write(confirmData);
-        //    this.peerBuffer.flush();
-        //} else if (Arrays.equals(SEQ_RESPONSE_CONFIRM_ID, Arrays.copyOfRange(data, 0, SEQ_RESPONSE_CONFIRM_ID.lenth))) {
-        //    // an initiator peer receiving the confirmation
-        //    var messageId = subarray(data, SEQ_RESPONSE_CONFIRM_ID.length + 1, data.length);
-        //    this.replyQueues.remove(messageId);
-        //} else {
-            try {
-                //log.info("***> creating message from {} bytes", data.length);
-                Message message = Message.fromByteBuffer(bb);
-                if (message == null) {
-                    log.trace("peerBufferReady - null message from {} bytes (unrecognised magic/type?), skipping", data.length);
-                    return;
-                }
-                log.debug("*=> type {} message received ({} bytes, id: {})", message.getType(), data.length, message.getId());
-
-                // Handle message based on type
-                switch (message.getType()) {
-                    // Do we need this ? (seems like a TCP scenario only thing)
-                    // Does any ReticulumPeer ever require an other ReticulumPeer's peer list?
-                    //case GET_PEERS:
-                    //    //onGetPeersMessage(peer, message);
-                    //    onGetReticulumPeersMessage(peer, message);
-                    //    break;
-
-                    case PING:
-                        this.lastPingResponseReceived = Instant.now();
-                        if (isFalse(this.isInitiator)) {
-                            onPingMessage(this, message);
-                        }
-                        break;
-
-                    case PONG:
-                        log.trace("PONG received");
-                        addToQueue(message);  // as response in blocking queue for ping getResponse
-                        break;
-
-                    // Do we need this ? (no need to relay peer list...)
-                    case PEERS_V2:
-                        RNS.getInstance().onPeersV2Message(this, message);
-                        break;
-
-                    case BLOCK_SUMMARIES:
-                        // from Synchronizer
-                        addToQueue(message);
-                        break;
-
-                    case BLOCK_SUMMARIES_V2:
-                        // from Synchronizer
-                        addToQueue(message);
-                        break;
-
-                    case SIGNATURES:
-                        // from Synchronizer
-                        addToQueue(message);
-                        break;
-
-                    case BLOCK:
-                        // from Synchronizer
-                        addToQueue(message);
-                        break;
-
-                    case BLOCK_V2:
-                        // from Synchronizer
-                        addToQueue(message);
-                        break;
-
-                    default:
-                        log.trace("default - type {} message received ({} bytes)", message.getType(), data.length);
-                        // Route through pendingMessages for async processing (avoids blocking the Reticulum callback thread)
-                        addToQueue(message);
-                        break;
-                }
-            } catch (MessageException e) {
-                log.error("peerBufferReady - {} from peer {}", e, this);
-                // don't take any chances:
-                // can happen if link is closed by peer in which case we close this side of the link
-                this.peerData.setLastMisbehaved(NTP.getTime());
-                //if (nonNull(this.peerBuffer)) {
-                //    shutdownChannel();
-                //    this.peerBuffer.close();
-                //}
-                //peerLink.teardown();
+    /**
+     * Parses every complete Qortal message in {@link #rxPending} and keeps the incomplete tail
+     * for the next read. A Reticulum Buffer is a byte stream: one message may arrive split over
+     * several ready callbacks, and one callback may carry several messages. The previous code
+     * parsed each read as exactly one message, so anything larger than one link packet was lost.
+     * <p>
+     * Zero bytes between messages are skipped: senders on library versions before the
+     * RawChannelWriter fix pad short incompressible segments with zeros up to MAX_DATA_LEN, and
+     * a Qortal message never starts with 0 (the magic is ASCII). Caller holds {@link #rxLock}.
+     */
+    private void parseRxMessages() {
+        int pos = 0;
+        while (true) {
+            while (pos < this.rxPendingLength && this.rxPending[pos] == 0) {
+                pos++;
             }
-        //}
+            if (pos >= this.rxPendingLength) break;
+
+            ByteBuffer bb = ByteBuffer.wrap(this.rxPending, pos, this.rxPendingLength - pos).slice();
+            Message message;
+            try {
+                message = Message.fromByteBuffer(bb);
+            } catch (MessageException e) {
+                // Framing is lost (e.g. a message truncated by an older sender): drop what we
+                // have and resynchronise on the next read. Not a sign of a hostile peer — Link
+                // traffic is authenticated — so the peer is not marked misbehaved.
+                if (this.rxFramingErrors++ == 0) {
+                    log.info("peerBufferReady - {} from peer {}, discarding {} buffered bytes (further occurrences at DEBUG)",
+                            e.getMessage(), remoteLogId(), this.rxPendingLength - pos);
+                } else {
+                    log.debug("peerBufferReady - {} from peer {}, discarding {} buffered bytes",
+                            e.getMessage(), remoteLogId(), this.rxPendingLength - pos);
+                }
+                pos = this.rxPendingLength;
+                break;
+            }
+            if (message == null) {
+                // Incomplete: wait for more bytes
+                break;
+            }
+            pos += bb.position();
+            log.debug("*=> type {} message received (id: {})", message.getType(), message.getId());
+            handleIncomingMessage(message);
+        }
+
+        if (pos > 0) {
+            int remaining = this.rxPendingLength - pos;
+            // Fresh array: parsed messages may still reference slices of the old one
+            this.rxPending = remaining == 0 ? new byte[0]
+                    : Arrays.copyOfRange(this.rxPending, pos, this.rxPendingLength);
+            this.rxPendingLength = remaining;
+        }
+    }
+
+    private void handleIncomingMessage(Message message) {
+        // Handle message based on type
+        switch (message.getType()) {
+            // Do we need this ? (seems like a TCP scenario only thing)
+            // Does any ReticulumPeer ever require an other ReticulumPeer's peer list?
+            //case GET_PEERS:
+            //    //onGetPeersMessage(peer, message);
+            //    onGetReticulumPeersMessage(peer, message);
+            //    break;
+
+            case PING:
+                this.lastPingResponseReceived = Instant.now();
+                if (isFalse(this.isInitiator)) {
+                    onPingMessage(this, message);
+                }
+                break;
+
+            case PONG:
+                log.trace("PONG received");
+                addToQueue(message);  // as response in blocking queue for ping getResponse
+                break;
+
+            // Do we need this ? (no need to relay peer list...)
+            case PEERS_V2:
+                RNS.getInstance().onPeersV2Message(this, message);
+                break;
+
+            case BLOCK_SUMMARIES:
+                // from Synchronizer
+                addToQueue(message);
+                break;
+
+            case BLOCK_SUMMARIES_V2:
+                // from Synchronizer
+                addToQueue(message);
+                break;
+
+            case SIGNATURES:
+                // from Synchronizer
+                addToQueue(message);
+                break;
+
+            case BLOCK:
+                // from Synchronizer
+                addToQueue(message);
+                break;
+
+            case BLOCK_V2:
+                // from Synchronizer
+                addToQueue(message);
+                break;
+
+            default:
+                log.trace("default - type {} message received", message.getType());
+                // Route through pendingMessages for async processing (avoids blocking the Reticulum callback thread)
+                addToQueue(message);
+                break;
+        }
     }
 
     /**
@@ -1117,8 +1170,7 @@ public class ReticulumPeer implements Peer {
         try {
             PongMessage pongMessage = new PongMessage();
             pongMessage.setId(message.getId());  // use the ping message id (for ping getResponse)
-            buf.write(pongMessage.toBytes());
-            buf.flush();
+            if (!writeWholeMessage(buf, pongMessage)) return;
             this.lastAccessTimestamp = Instant.now();
             setLastPingSent(Instant.now().toEpochMilli());
         } catch (MessageException e) {
@@ -1222,8 +1274,10 @@ public class ReticulumPeer implements Peer {
                 log.debug("sendMessageWithTimeout - buffer unavailable for {}", this);
                 return false;
             }
-            buf.write(message.toBytes());
-            buf.flush();
+            if (!writeWholeMessage(buf, message)) {
+                log.debug("sendMessageWithTimeout - {} to {} not fully written", message.getType(), remoteLogId());
+                return false;
+            }
             //// send a message to confirm receipt over the buffer
             //var messageId = message.getId();
             //var confirmData = concatArrays(SEQ_REQUEST_CONFIRM_ID,"::".getBytes(UTF_8), messageId.getBytes(UTF_8));
@@ -1316,6 +1370,20 @@ public class ReticulumPeer implements Peer {
     }
 
     /**
+     * Writes one whole message to the buffer. The library splits it over as many channel
+     * packets as needed and waits for window space; {@link #txLock} keeps two messages'
+     * packets from interleaving on the stream.
+     *
+     * @return true if every byte was handed to the channel
+     */
+    private boolean writeWholeMessage(BufferedRWPair buf, Message message) throws MessageException {
+        byte[] bytes = message.toBytes();
+        synchronized (this.txLock) {
+            return buf.write(bytes);
+        }
+    }
+
+    /**
      * Send a Qortal message using a Reticulum Buffer
      * 
      * @param message message to be sent
@@ -1341,8 +1409,12 @@ public class ReticulumPeer implements Peer {
                         log.trace("sendMessage - buffer not available for {}", this);
                         return false;
                     }
-                    peerBuffer.write(message.toBytes());
-                    peerBuffer.flush();
+                    if (!writeWholeMessage(peerBuffer, message)) {
+                        // Link closed or no window space in time. Not proof the peer is gone:
+                        // a CLOSED link is handled by the status check above on the next send.
+                        log.debug("sendMessage - {} to {} not fully written", message.getType(), remoteLogId());
+                        return false;
+                    }
                     //return true;  // done at end of method
                 }
             } else {
