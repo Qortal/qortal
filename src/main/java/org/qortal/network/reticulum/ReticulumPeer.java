@@ -1011,7 +1011,7 @@ public class ReticulumPeer implements Peer {
             // Adding message to queue will unblock thread waiting for response
             this.replyQueues.get(message.getId()).add(message);
             // Consumed elsewhere (getResponseWithTimeout)
-            log.info("addToQueue - queue size: {}, message type: {} (id: {})", queue.size(), message.getType(), message.getId());
+            log.debug("addToQueue - queue size: {}, message type: {} (id: {})", queue.size(), message.getType(), message.getId());
         }
         else if (!this.pendingMessages.offer(message)) {
             log.info("[{}] Busy, no room to queue message from peer {} - discarding",
