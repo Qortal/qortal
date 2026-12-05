@@ -463,12 +463,10 @@ public class ReticulumPeer implements Peer {
     }
 
     public void shutdownChannel() {
-        // Do NOT call channel.shutdown() — it deadlocks with Channel.receive():
-        //   shutdown()  acquires synchronized(channel) first, then lock
-        //   receive()   acquires lock first, then synchronized(channel) via runCallbacks()
-        // Inverted lock order → ABBA deadlock between rnsWorkerPool and Reticulum receive thread.
-        // The Reticulum library cleans up the Channel when the Link closes; we just drop our
-        // references. peerBufferReady() has a null guard to safely ignore any late callbacks.
+        // No channel.shutdown() needed: the Reticulum library shuts the Channel down itself
+        // when the Link closes (and since 5bfb06fe0b, Channel.shutdown() no longer deadlocks
+        // with Channel.receive()). We just drop our references. peerBufferReady() has a null
+        // guard to safely ignore any late callbacks.
         this.channel = null;
         this.peerBuffer = null;
     }
