@@ -1,6 +1,5 @@
 package org.qortal.api.restricted.resource;
 
-import com.google.common.collect.Lists;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
 import io.swagger.v3.oas.annotations.enums.ParameterIn;
@@ -16,6 +15,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.logging.log4j.core.LoggerContext;
 import org.apache.logging.log4j.core.appender.RollingFileAppender;
+import org.apache.commons.io.input.ReversedLinesFileReader;
 import org.json.JSONArray;
 import org.qortal.account.Account;
 import org.qortal.account.PrivateKeyAccount;
@@ -58,6 +58,7 @@ import java.io.StringWriter;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.UnknownHostException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.security.KeyStore;
@@ -65,11 +66,13 @@ import java.security.cert.Certificate;
 import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 @Path("/admin")
 @Tag(name = "Admin")
@@ -346,7 +349,9 @@ public class AdminResource {
 			)
 		}
 	)
-	public Settings settings() {
+	@SecurityRequirement(name = "apiKey")
+	public Settings settings(@HeaderParam(Security.API_KEY_HEADER) String apiKey) {
+		Security.checkApiCallAllowed(request);
 		Settings nodeSettings = Settings.getInstance();
 
 		return nodeSettings;
@@ -362,7 +367,9 @@ public class AdminResource {
 					)
 			}
 	)
-	public String setting(@PathParam("setting") String setting) {
+	@SecurityRequirement(name = "apiKey")
+	public String setting(@HeaderParam(Security.API_KEY_HEADER) String apiKey, @PathParam("setting") String setting) {
+		Security.checkApiCallAllowed(request);
 		try {
 			Object settingValue = FieldUtils.readField(Settings.getInstance(), setting, true);
 			if (settingValue == null) {
@@ -705,71 +712,98 @@ public class AdminResource {
 	@GET
 	@Path("/logs")
 	@Operation(
-		summary = "Return logs entries",
-		description = "Limit pegged to 500 max",
-		responses = {
-			@ApiResponse(
-				content = @Content(mediaType = MediaType.TEXT_PLAIN, schema = @Schema(type = "string"))
-			)
-		}
+			summary = "Return logs entries",
+			description = "Limit pegged to 500 max",
+			responses = {
+					@ApiResponse(
+							content = @Content(mediaType = MediaType.TEXT_PLAIN, schema = @Schema(type = "string"))
+					)
+			}
 	)
-	public String fetchLogs(@Parameter(
+	@SecurityRequirement(name = "apiKey")
+	public String fetchLogs(@HeaderParam(Security.API_KEY_HEADER) String apiKey, @Parameter(
 			ref = "limit"
-			) @QueryParam("limit") Integer limit, @Parameter(
-				ref = "offset"
-			) @QueryParam("offset") Integer offset, @Parameter(
-				name = "tail",
-				description = "Fetch most recent log lines",
-				schema = @Schema(type = "boolean")
-			) @QueryParam("tail") Boolean tail, @Parameter(
-				ref = "reverse"
-			) @QueryParam("reverse") Boolean reverse) {
+	) @QueryParam("limit") Integer limit, @Parameter(
+			ref = "offset"
+	) @QueryParam("offset") Integer offset, @Parameter(
+			name = "tail",
+			description = "Fetch most recent log lines",
+			schema = @Schema(type = "boolean")
+	) @QueryParam("tail") Boolean tail, @Parameter(
+			ref = "reverse"
+	) @QueryParam("reverse") Boolean reverse) {
+		Security.checkApiCallAllowed(request);
+
 		LoggerContext loggerContext = (LoggerContext) LogManager.getContext();
 		RollingFileAppender fileAppender = (RollingFileAppender) loggerContext.getConfiguration().getAppenders().values().stream().filter(appender -> appender instanceof RollingFileAppender).findFirst().get();
 
 		String filename = fileAppender.getManager().getFileName();
 		java.nio.file.Path logPath = Paths.get(filename);
 
+		// Validate inputs upfront before touching the disk
+		if (offset != null && offset < 0)
+			return "";
+
+		if (limit != null && limit <= 0)
+			return "";
+
+		int effectiveLimit = (limit != null) ? Math.min(limit, MAX_LOG_LINES) : MAX_LOG_LINES;
+		int effectiveOffset = (offset != null) ? offset : 0;
+		boolean isReverse = (reverse != null && reverse);
+		boolean isTail = (tail != null && tail);
+
 		try {
-			List<String> logLines = Files.readAllLines(logPath);
+			List<String> logLines;
 
-			// Slicing
-			if (reverse != null && reverse)
-				logLines = Lists.reverse(logLines);
+			if (isTail && limit != null) {
+				// Tail mode: read only the last `limit` lines from the end of the file
+				logLines = readFromEnd(logPath, limit);
+				// Restore chronological order first, matching original logic before offset/limit slicing
+				Collections.reverse(logLines);
 
-			// Tail mode - return the last X lines (where X = limit)
-			if (tail != null && tail) {
-				if (limit != null && limit > 0) {
-					offset = logLines.size() - limit;
+				if (effectiveOffset >= logLines.size())
+					return "";
+
+				int end = Math.min(effectiveOffset + effectiveLimit, logLines.size());
+				logLines = logLines.subList(effectiveOffset, end);
+			} else if (isReverse) {
+				// Reverse mode: read from the end of the file up to offset + effectiveLimit
+				int linesNeeded = effectiveOffset + effectiveLimit;
+				logLines = readFromEnd(logPath, linesNeeded);
+
+				if (effectiveOffset >= logLines.size())
+					return "";
+
+				int end = Math.min(effectiveOffset + effectiveLimit, logLines.size());
+				logLines = logLines.subList(effectiveOffset, end);
+			} else {
+				// Standard forward read: stream and stop as soon as offset + effectiveLimit is reached
+				try (Stream<String> stream = Files.lines(logPath, StandardCharsets.UTF_8)) {
+					logLines = stream
+							.skip(effectiveOffset)
+							.limit(effectiveLimit)
+							.collect(Collectors.toList());
 				}
 			}
-
-			// offset out of bounds?
-			if (offset != null && (offset < 0 || offset >= logLines.size()))
-				return "";
-
-			if (offset != null) {
-				offset = Math.min(offset, logLines.size() - 1);
-				logLines.subList(0, offset).clear();
-			}
-
-			// invalid limit
-			if (limit != null && limit <= 0)
-				return "";
-
-			if (limit != null)
-				limit = Math.min(limit, MAX_LOG_LINES);
-			else
-				limit = MAX_LOG_LINES;
-
-			limit = Math.min(limit, logLines.size());
-
-			logLines.subList(limit, logLines.size()).clear();
 
 			return String.join("\n", logLines);
 		} catch (IOException e) {
 			return "";
 		}
+	}
+
+	private List<String> readFromEnd(java.nio.file.Path path, int maxLines) throws IOException {
+		List<String> result = new ArrayList<>(Math.min(maxLines, MAX_LOG_LINES));
+		try (ReversedLinesFileReader reader = ReversedLinesFileReader.builder()
+				.setPath(path)
+				.setCharset(StandardCharsets.UTF_8)
+				.get()) {
+			String line;
+			while ((line = reader.readLine()) != null && result.size() < maxLines) {
+				result.add(line);
+			}
+		}
+		return result;
 	}
 
 	@POST
