@@ -13,7 +13,10 @@ import org.qortal.arbitrary.misc.Category;
 import org.qortal.arbitrary.misc.Service;
 import org.qortal.block.BlockChain;
 import org.qortal.controller.arbitrary.ArbitraryDataManager;
+import org.qortal.data.arbitrary.ArbitraryResourceCursor;
+import org.qortal.data.arbitrary.ArbitraryResourceData;
 import org.qortal.data.arbitrary.ArbitraryResourceMetadata;
+import org.qortal.data.arbitrary.ArbitraryResourceRepairCandidate;
 import org.qortal.data.transaction.ArbitraryTransactionData;
 import org.qortal.data.transaction.RegisterNameTransactionData;
 import org.qortal.repository.DataException;
@@ -23,6 +26,7 @@ import org.qortal.test.common.ArbitraryUtils;
 import org.qortal.test.common.Common;
 import org.qortal.test.common.TransactionUtils;
 import org.qortal.test.common.transaction.TestTransaction;
+import org.qortal.transaction.ArbitraryTransaction;
 import org.qortal.transaction.RegisterNameTransaction;
 import org.qortal.utils.Base58;
 import org.qortal.utils.NTP;
@@ -34,7 +38,10 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardOpenOption;
 import java.util.Arrays;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Objects;
 import java.util.Random;
 
 import static org.junit.Assert.*;
@@ -441,6 +448,333 @@ public class ArbitraryTransactionMetadataTests extends Common {
         // Missing or invalid categories should fall back to UNCATEGORIZED
         assertEquals(Category.UNCATEGORIZED, Category.uncategorizedValueOf("INVALID_CATEGORY"));
         assertEquals(Category.UNCATEGORIZED, Category.uncategorizedValueOf("Qortal")); // Case-sensitive match required
+    }
+
+    /**
+     * Regression test for the "search results omit metadata" bug.
+     * <p>
+     * A resource can have its metadata file on disk yet no {@code ArbitraryMetadataCache} row, in
+     * which case resource search omits the {@code metadata} object. The fix is that the metadata
+     * reconciliation path must treat the missing row as "incomplete" and repair it from the local
+     * file, rather than skipping the resource because the file exists.
+     * <p>
+     * This test reproduces the broken state (row deleted, file retained), proves the row-based check
+     * reports it, then proves the repair path recreates the row so search exposes the metadata again.
+     */
+    @Test
+    public void testMetadataCacheRowRepairedWhenFileExistsLocally() throws DataException, IOException {
+        try (final Repository repository = RepositoryManager.getRepository()) {
+            PrivateKeyAccount alice = Common.getTestAccount(repository, "alice");
+            String publicKey58 = Base58.encode(alice.getPublicKey());
+            String name = "TEST";
+            String identifier = null;
+            Service service = Service.ARBITRARY_DATA;
+            int chunkSize = 10000;
+            int dataLength = 1000;
+
+            String title = "Repair test title";
+            String description = "Repair test description";
+            List<String> tags = Arrays.asList("repair", "metadata", "cache");
+            Category category = Category.QORTAL;
+
+            // Register the name to Alice
+            RegisterNameTransactionData transactionData = new RegisterNameTransactionData(TestTransaction.generateBase(alice), name, "");
+            transactionData.setFee(new RegisterNameTransaction(null, null).getUnitFee(transactionData.getTimestamp()));
+            TransactionUtils.signAndMint(repository, transactionData, alice);
+
+            // Publish the resource with metadata
+            Path path1 = ArbitraryUtils.generateRandomDataPath(dataLength);
+            long fee = BlockChain.getInstance().getUnitFeeAtTimestamp(NTP.getTime());
+            ArbitraryDataFile arbitraryDataFile = ArbitraryUtils.createAndMintTxn(repository, publicKey58, path1, name,
+                    identifier, ArbitraryTransactionData.Method.PUT, service, alice, chunkSize, fee, false,
+                    title, description, tags, category);
+
+            // Transaction processing should have created the metadata cache row
+            assertTrue("Metadata cache row should exist after publishing",
+                    repository.getArbitraryRepository().hasArbitraryMetadata(service, name, identifier));
+
+            // Locate the latest transaction, which is what the repair path is given
+            ArbitraryTransactionData latestTransactionData = repository.getArbitraryRepository()
+                    .getLatestTransaction(name, service, null, identifier);
+            assertNotNull(latestTransactionData);
+            assertNotNull(latestTransactionData.getMetadataHash());
+
+            // The metadata file must be present locally - this is the precondition the old code checked
+            ArbitraryDataFile metadataFile = ArbitraryDataFile.fromHash(
+                    latestTransactionData.getMetadataHash(), latestTransactionData.getSignature());
+            assertTrue("Metadata file should exist locally", metadataFile.exists());
+
+            // Simulate the broken state: row missing, file still on disk
+            ArbitraryResourceData resourceData = new ArbitraryResourceData();
+            resourceData.service = service;
+            resourceData.name = name;
+            // Identifiers are stored as "default" when null
+            resourceData.identifier = "default";
+
+            ArbitraryResourceMetadata metadataToDelete = new ArbitraryResourceMetadata();
+            metadataToDelete.setArbitraryResourceData(resourceData);
+            repository.getArbitraryRepository().delete(metadataToDelete);
+            repository.saveChanges();
+
+            // A file-existence check would wrongly report "nothing missing" here
+            assertTrue("Metadata file should still exist after deleting the row", metadataFile.exists());
+            // ...whereas the row-based check correctly reports the gap
+            assertFalse("Metadata cache row should be missing after deletion",
+                    repository.getArbitraryRepository().hasArbitraryMetadata(service, name, identifier));
+
+            // Search must omit metadata while the row is absent
+            ArbitraryResourceData beforeRepair = repository.getArbitraryRepository()
+                    .getArbitraryResource(service, name, identifier);
+            assertNotNull(beforeRepair);
+            assertNull("Metadata should be omitted from search results while the row is missing", beforeRepair.metadata);
+
+            // Run the repair path used by the metadata reconciliation loop
+            ArbitraryTransaction repairTransaction = new ArbitraryTransaction(repository, latestTransactionData);
+            repairTransaction.updateArbitraryResourceCacheIncludingMetadata(repository, new HashSet<>(0), new HashMap<>(0));
+            repository.saveChanges();
+
+            // The row must now be present again
+            assertTrue("Metadata cache row should be repaired from the local file",
+                    repository.getArbitraryRepository().hasArbitraryMetadata(service, name, identifier));
+
+            // And search must expose the metadata again
+            ArbitraryResourceData afterRepair = repository.getArbitraryRepository()
+                    .getArbitraryResource(service, name, identifier);
+            assertNotNull(afterRepair);
+            assertNotNull("Metadata should be returned from search after repair", afterRepair.metadata);
+            assertEquals(title, afterRepair.metadata.getTitle());
+            assertEquals(description, afterRepair.metadata.getDescription());
+            assertEquals(tags, afterRepair.metadata.getTags());
+            assertEquals(category, afterRepair.metadata.getCategory());
+        }
+    }
+
+    /**
+     * The targeted repair must find a resource whose metadata row is missing, and must stop
+     * reporting it once the row is restored.
+     * <p>
+     * This covers the gap that the sequential newest-first walk leaves behind: the anti-join is
+     * keyed, so it reaches resources regardless of how old they are.
+     */
+    @Test
+    public void testResourcesMissingMetadataCacheRowFindsAndClearsGap() throws DataException, IOException {
+        try (final Repository repository = RepositoryManager.getRepository()) {
+            PrivateKeyAccount alice = Common.getTestAccount(repository, "alice");
+            String publicKey58 = Base58.encode(alice.getPublicKey());
+            String name = "TARGETED";
+            String identifier = null;
+            Service service = Service.ARBITRARY_DATA;
+            int chunkSize = 10000;
+            int dataLength = 1000;
+
+            RegisterNameTransactionData transactionData = new RegisterNameTransactionData(TestTransaction.generateBase(alice), name, "");
+            transactionData.setFee(new RegisterNameTransaction(null, null).getUnitFee(transactionData.getTimestamp()));
+            TransactionUtils.signAndMint(repository, transactionData, alice);
+
+            Path path = ArbitraryUtils.generateRandomDataPath(dataLength);
+            long fee = BlockChain.getInstance().getUnitFeeAtTimestamp(NTP.getTime());
+            ArbitraryUtils.createAndMintTxn(repository, publicKey58, path, name, identifier,
+                    ArbitraryTransactionData.Method.PUT, service, alice, chunkSize, fee, false,
+                    "Targeted repair", "Targeted repair description",
+                    Arrays.asList("targeted"), Category.QORTAL);
+
+            // Healthy state: this resource must not be reported as missing
+            assertFalse("Resource with a metadata row must not be reported as missing",
+                    containsResource(repository, service, name, identifier));
+
+            // Break it
+            ArbitraryTransactionData latestTransactionData = repository.getArbitraryRepository()
+                    .getLatestTransaction(name, service, null, identifier);
+            assertNotNull(latestTransactionData);
+
+            ArbitraryResourceData resourceData = new ArbitraryResourceData();
+            resourceData.service = service;
+            resourceData.name = name;
+            resourceData.identifier = "default";
+
+            ArbitraryResourceMetadata metadataToDelete = new ArbitraryResourceMetadata();
+            metadataToDelete.setArbitraryResourceData(resourceData);
+            repository.getArbitraryRepository().delete(metadataToDelete);
+            repository.saveChanges();
+
+            // The anti-join must now find it, regardless of its age
+            assertTrue("Resource missing its metadata row must be reported by the targeted query",
+                    containsResource(repository, service, name, identifier));
+
+            // Repair it, then confirm it is no longer reported
+            ArbitraryTransaction repairTransaction = new ArbitraryTransaction(repository, latestTransactionData);
+            repairTransaction.updateArbitraryResourceCacheIncludingMetadata(repository, new HashSet<>(0), new HashMap<>(0));
+            repository.saveChanges();
+
+            assertFalse("Repaired resource must no longer be reported as missing",
+                    containsResource(repository, service, name, identifier));
+        }
+    }
+
+    /**
+     * A metadata row that exists but holds no content must be reported as needing repair.
+     * <p>
+     * This is the distinction between "no row" and "a row the read path ignores". The resource
+     * search attaches metadata only when {@code ArbitraryResourceMetadata.hasMetadata()} is true,
+     * i.e. when at least one of title, description, tags or category is set. A row written from a
+     * metadata file that parsed but carried nothing therefore looks exactly like a missing one to
+     * every caller - but an anti-join that only tests for a NULL join column sees a healthy row and
+     * never offers it for repair. The resource is then stuck: invisible in search and unreachable
+     * by the sweep.
+     */
+    @Test
+    public void testEmptyMetadataRowIsReportedForRepair() throws DataException, IOException {
+        try (final Repository repository = RepositoryManager.getRepository()) {
+            PrivateKeyAccount alice = Common.getTestAccount(repository, "alice");
+            String publicKey58 = Base58.encode(alice.getPublicKey());
+            String name = "HOLLOW";
+            String identifier = null;
+            Service service = Service.ARBITRARY_DATA;
+            int chunkSize = 10000;
+            int dataLength = 1000;
+
+            RegisterNameTransactionData transactionData = new RegisterNameTransactionData(TestTransaction.generateBase(alice), name, "");
+            transactionData.setFee(new RegisterNameTransaction(null, null).getUnitFee(transactionData.getTimestamp()));
+            TransactionUtils.signAndMint(repository, transactionData, alice);
+
+            Path path = ArbitraryUtils.generateRandomDataPath(dataLength);
+            long fee = BlockChain.getInstance().getUnitFeeAtTimestamp(NTP.getTime());
+            ArbitraryUtils.createAndMintTxn(repository, publicKey58, path, name, identifier,
+                    ArbitraryTransactionData.Method.PUT, service, alice, chunkSize, fee, false,
+                    "Hollow title", "Hollow description",
+                    Arrays.asList("hollow"), Category.QORTAL);
+
+            assertFalse("Resource with real metadata must not be reported as missing",
+                    containsResource(repository, service, name, identifier));
+
+            // Replace the populated row with an empty one, the shape a titleless metadata file
+            // produces. Written directly so the test does not depend on the write-side guard.
+            ArbitraryResourceData resourceData = new ArbitraryResourceData();
+            resourceData.service = service;
+            resourceData.name = name;
+            resourceData.identifier = "default";
+
+            ArbitraryResourceMetadata emptyMetadata = new ArbitraryResourceMetadata();
+            emptyMetadata.setArbitraryResourceData(resourceData);
+            repository.getArbitraryRepository().save(emptyMetadata);
+            repository.saveChanges();
+
+            // The row exists, yet it renders as no metadata at all...
+            final ArbitraryResourceRepairCandidate entry = findInPage(repository, service, name, identifier);
+            assertNotNull("The search cache row must still be present", entry);
+            assertNull("An empty metadata row carries no metadata to expose", entry.resource.metadata);
+
+            // ...so it must be treated as repairable rather than as a healthy row.
+            assertTrue("Metadata row with no content must be reported for repair",
+                    containsResource(repository, service, name, identifier));
+        }
+    }
+
+    /**
+     * Paging must step over every resource exactly once, including rows that share a
+     * {@code created_when} value.
+     * <p>
+     * This guards a specific regression class. {@code created_when} is a block timestamp, so every
+     * resource published in one block shares it. Paging with {@code created_when < cursor} silently
+     * skips the rest of a tie group; paging with {@code <= cursor} and no tie-breaker re-reads one
+     * forever. A previous version of the sweep also advanced its cursor by a single row per batch,
+     * which was correct but quadratic, so it could never finish a real backlog.
+     * <p>
+     * The assertion is simply that repeated small pages, concatenated, cover the table without
+     * duplicates - whatever the page size and however the timestamps cluster.
+     */
+    @Test
+    public void testRepairPageWalkVisitsEveryResourceExactlyOnce() throws DataException, IOException {
+        try (final Repository repository = RepositoryManager.getRepository()) {
+            PrivateKeyAccount alice = Common.getTestAccount(repository, "alice");
+            String publicKey58 = Base58.encode(alice.getPublicKey());
+            String name = "PAGEWALK";
+            Service service = Service.ARBITRARY_DATA;
+            int chunkSize = 10000;
+            int dataLength = 500;
+            int resourceCount = 7;
+
+            RegisterNameTransactionData transactionData = new RegisterNameTransactionData(TestTransaction.generateBase(alice), name, "");
+            transactionData.setFee(new RegisterNameTransaction(null, null).getUnitFee(transactionData.getTimestamp()));
+            TransactionUtils.signAndMint(repository, transactionData, alice);
+
+            long fee = BlockChain.getInstance().getUnitFeeAtTimestamp(NTP.getTime());
+            for (int i = 0; i < resourceCount; i++) {
+                Path path = ArbitraryUtils.generateRandomDataPath(dataLength);
+                ArbitraryUtils.createAndMintTxn(repository, publicKey58, path, name, "ident" + i,
+                        ArbitraryTransactionData.Method.PUT, service, alice, chunkSize, fee, false,
+                        "Page walk " + i, "description", Arrays.asList("walk"), Category.QORTAL);
+            }
+
+            // Walk with a page size that does not divide the resource count, so the final page is short.
+            final int pageSize = 3;
+            java.util.Set<String> seen = new java.util.HashSet<>();
+            ArbitraryResourceCursor cursor = null;
+            int pages = 0;
+
+            while (true) {
+                List<ArbitraryResourceRepairCandidate> page = repository.getArbitraryRepository()
+                        .getResourcesMissingMetadataCacheRow(pageSize, cursor);
+                assertNotNull(page);
+                if (page.isEmpty()) {
+                    break;
+                }
+
+                assertTrue("A page must never exceed the requested size", page.size() <= pageSize);
+
+                for (ArbitraryResourceRepairCandidate candidate : page) {
+                    ArbitraryResourceData row = candidate.resource;
+                    if (service == row.service && name.equals(row.name) && row.identifier != null
+                            && row.identifier.startsWith("ident")) {
+                        assertTrue("Resource " + row.identifier + " was visited more than once",
+                                seen.add(row.identifier));
+                    }
+                }
+
+                ArbitraryResourceData last = page.get(page.size() - 1).resource;
+                cursor = new ArbitraryResourceCursor(last.created, last.name, last.identifier);
+
+                assertTrue("Page walk did not terminate", ++pages < 1000);
+            }
+
+            assertEquals("Every resource must be visited exactly once by the page walk",
+                    resourceCount, seen.size());
+        }
+    }
+
+    /**
+     * Whether the targeted query reports this resource as needing repair.
+     * <p>
+     * The query deliberately returns a whole page of resources with each row flagged, rather than
+     * filtering to the repairable ones: the sweeper needs an unfiltered page to advance its cursor.
+     * So the flag, not mere presence in the page, is what decides candidacy here.
+     */
+    private static boolean containsResource(Repository repository, Service service, String name, String identifier)
+            throws DataException {
+        ArbitraryResourceRepairCandidate entry = findInPage(repository, service, name, identifier);
+        // The page includes healthy resources too, so the flag is what marks this one as repairable.
+        return entry != null && entry.needsRepair;
+    }
+
+    /** The page entry for this resource, or {@code null} if the page does not include it. */
+    private static ArbitraryResourceRepairCandidate findInPage(Repository repository, Service service, String name,
+                                                               String identifier) throws DataException {
+        List<ArbitraryResourceRepairCandidate> page
+                = repository.getArbitraryRepository().getResourcesMissingMetadataCacheRow(null, null);
+        // The page is unfiltered, so candidacy is the flag on the row, not presence in the list.
+        if (page == null) {
+            return null;
+        }
+        // ArbitraryResourceData normalises a null identifier to "default", so compare on that basis
+        String expectedIdentifier = identifier != null ? identifier : "default";
+        for (ArbitraryResourceRepairCandidate candidate : page) {
+            ArbitraryResourceData row = candidate.resource;
+            if (row.service == service && name.equals(row.name)
+                    && expectedIdentifier.equals(row.identifier)) {
+                return candidate;
+            }
+        }
+        return null;
     }
 
 }

@@ -479,9 +479,23 @@ public class ArbitraryTransaction extends Transaction {
 					metadata.setDescription(transactionMetadata.getDescription());
 					metadata.setCategory(transactionMetadata.getCategory());
 					metadata.setTags(transactionMetadata.getTags());
-					repository.getArbitraryRepository().save(metadata);
-					metadata.setArbitraryResourceData(null); // clear back-reference before placing in cache to avoid circular serialization
-					arbitraryResourceData.metadata = metadata;
+
+					// Only persist a row that the read path would actually show. A metadata file can
+					// parse successfully while carrying no title, description, tags or category, and
+					// writing that as a row produces an entry that HSQLDBCacheUtils.getResources()
+					// discards (ArbitraryResourceMetadata.hasMetadata() is false). Such a row is worse
+					// than no row: the resource looks metadata-less in every search, yet the repair
+					// pass - which only looks for resources with no metadata row at all - can never
+					// see it, so the resource stays invisible until the row is removed by hand.
+					if (!metadata.hasMetadata()) {
+						LOGGER.debug("Not caching empty metadata for resource {}/{}/{}",
+								name, service.value, identifier);
+						metadata.setArbitraryResourceData(null);
+					} else {
+						repository.getArbitraryRepository().save(metadata);
+						metadata.setArbitraryResourceData(null); // clear back-reference before placing in cache to avoid circular serialization
+						arbitraryResourceData.metadata = metadata;
+					}
 
 					// First time we have metadata for this resource? Fire notification with metadata populated.
 					boolean hadNoMetadata = existingArbitraryResourceData == null

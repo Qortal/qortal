@@ -23,6 +23,7 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.text.NumberFormat;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -285,7 +286,25 @@ public class ArbitraryDataCacheManager extends Thread {
     }
 
     public void addToUpdateQueue(ArbitraryTransactionData transactionData) {
-        this.updateQueue.add(transactionData);
+        // Skip if an update for this transaction is already pending. The cache manager commits
+        // twice per entry, so a producer that re-queries before those commits land would otherwise
+        // queue the same resource repeatedly and starve everything else.
+        // ArbitraryTransactionData has no value equality, so dedupe on signature instead.
+        final byte[] signature = transactionData.getSignature();
+        if (signature == null) {
+            this.updateQueue.add(transactionData);
+            return;
+        }
+
+        synchronized (this.updateQueue) {
+            for (ArbitraryTransactionData pending : this.updateQueue) {
+                if (Arrays.equals(pending.getSignature(), signature)) {
+                    return;
+                }
+            }
+
+            this.updateQueue.add(transactionData);
+        }
     }
 
     public boolean needsArbitraryResourcesCacheRebuild(Repository repository) throws DataException {
