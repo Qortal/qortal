@@ -62,7 +62,6 @@ public class HSQLDBCacheUtils {
             return Long.compare(a != null ? a : Long.MIN_VALUE, b != null ? b : Long.MIN_VALUE);
         }
     };
-    private static final String DEFAULT_IDENTIFIER = "default";
     private static final int ZERO = 0;
     private static Timer dbCacheTimer;
     private static Timer balanceRecorderTimer;
@@ -544,7 +543,9 @@ public class HSQLDBCacheUtils {
     }
 
     private static boolean isDefaultIdentifier(String identifier) {
-        return identifier == null || DEFAULT_IDENTIFIER.equals(identifier);
+        // Shared with the storage mapping so the read path cannot disagree with the write path
+        // about which identifier means "the default resource".
+        return ArbitraryResourceCache.fromStoredIdentifier(identifier) == null;
     }
 
     /**
@@ -970,9 +971,7 @@ public class HSQLDBCacheUtils {
 
                 byte[] latestSignatureResult = resultSet.getBytes(16);
 
-                if (Objects.equals(identifierResult, "default")) {
-                    identifierResult = null;
-                }
+                identifierResult = ArbitraryResourceCache.fromStoredIdentifier(identifierResult);
 
                 ArbitraryResourceData arbitraryResourceData = new ArbitraryResourceData();
                 arbitraryResourceData.name = nameResult;

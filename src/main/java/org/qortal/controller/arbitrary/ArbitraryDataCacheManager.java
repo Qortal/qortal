@@ -2,8 +2,10 @@ package org.qortal.controller.arbitrary;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.qortal.arbitrary.misc.Service;
 import org.qortal.controller.Controller;
 import org.qortal.data.arbitrary.ArbitraryResourceData;
+import org.qortal.data.arbitrary.ArbitraryResourceMetadata;
 import org.qortal.data.transaction.ArbitraryTransactionData;
 import org.qortal.event.DataMonitorEvent;
 import org.qortal.event.EventBus;
@@ -283,6 +285,88 @@ public class ArbitraryDataCacheManager extends Thread {
         catch (Exception e) {
             LOGGER.error(e.getMessage(), e);
         }
+    }
+
+    /**
+     * Re-derives one resource's cache rows from its transaction history.
+     * <p>
+     * Until now the only way to force a repair was {@code POST /arbitrary/resources/cache/rebuild},
+     * which walks every named transaction on the chain. On a large node that is an operator-hostile
+     * operation to reach for when a single resource is wrong, and it also discards the reason the
+     * resource was wrong. This is the targeted counterpart: it re-runs the exact write path for one
+     * {@code (service, name, identifier)} and commits it.
+     * <p>
+     * It deliberately re-uses {@link ArbitraryTransaction#updateArbitraryResourceCacheIncludingMetadata}
+     * rather than writing rows itself, so a resync cannot disagree with normal processing about what
+     * the row should contain. The three cases it has to handle are the same three the write path
+     * does, and it resolves them with the same rules:
+     * <ul>
+     * <li>No transaction exists at all - the resource row is deleted, and the metadata row with it
+     * through the foreign key's {@code ON DELETE CASCADE}.</li>
+     * <li>The latest transaction advertises no metadata hash - the publisher withdrew metadata, so
+     * any stale metadata row is deleted. This is the authoritative test, not "is the file on
+     * disk".</li>
+     * <li>Otherwise the row is left to the normal path, which rewrites it when the metadata file is
+     * present and leaves it alone when it is not.</li>
+     * </ul>
+     *
+     * @param service the resource service
+     * @param name the resource name
+     * @param identifier the identifier, or {@code null}/empty/{@code "default"} for the default
+     * @return true if a cache row exists for the resource afterwards, false if the resource has no
+     *         on-chain transaction and was therefore removed from the cache
+     */
+    public boolean resyncResource(Repository repository, Service service, String name, String identifier)
+            throws DataException {
+        // Match the normalisation every other resource-facing entry point applies, so that a caller
+        // passing "default" resyncs the default resource rather than a distinct one.
+        if (identifier == null || identifier.isEmpty() || identifier.equals("default")) {
+            identifier = null;
+        }
+
+        if (service == null || name == null) {
+            throw new DataException("Can't resync a resource without a service and name");
+        }
+
+        ArbitraryTransactionData latestTransactionData = repository.getArbitraryRepository()
+                .getLatestTransaction(name, service, null, identifier);
+
+        if (latestTransactionData == null) {
+            // Nothing on chain for this resource, so it should not be in the cache either.
+            LOGGER.info("Resync found no transactions for {}/{}/{}; removing cache row",
+                    name, service.value, identifier);
+            repository.getArbitraryRepository()
+                    .delete(new ArbitraryResourceData(service, name, identifier));
+            repository.saveChanges();
+            return false;
+        }
+
+        // Re-run the standard write path for the latest transaction. It resolves the resource's
+        // creation/update times and size, and writes the metadata row when the file is local.
+        ArbitraryTransaction arbitraryTransaction =
+                new ArbitraryTransaction(repository, latestTransactionData);
+        arbitraryTransaction.updateArbitraryResourceCacheIncludingMetadata(
+                repository, new HashSet<>(0), new HashMap<>(0));
+
+        if (latestTransactionData.getMetadataHash() == null) {
+            // The latest transaction is authoritative, and it advertises no metadata. Any row left
+            // from an earlier version is now wrong - delete it. The write path above never writes
+            // one in this case, but it also never removes a pre-existing one.
+            ArbitraryResourceMetadata staleMetadata = new ArbitraryResourceMetadata();
+            staleMetadata.setArbitraryResourceData(new ArbitraryResourceData(service, name, identifier));
+            repository.getArbitraryRepository().delete(staleMetadata);
+            LOGGER.info("Resync cleared withdrawn metadata for {}/{}/{}", name, service.value, identifier);
+        }
+
+        repository.saveChanges();
+
+        // Status is a separate, disk-heavy computation and is committed on its own, exactly as the
+        // queue-driven path does, so a slow status scan cannot fail the cache repair.
+        arbitraryTransaction.updateArbitraryResourceStatus(repository);
+        repository.saveChanges();
+
+        LOGGER.info("Resynced arbitrary resource cache for {}/{}/{}", name, service.value, identifier);
+        return true;
     }
 
     public void addToUpdateQueue(ArbitraryTransactionData transactionData) {

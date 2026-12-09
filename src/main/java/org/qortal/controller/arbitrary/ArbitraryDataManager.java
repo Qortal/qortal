@@ -28,6 +28,7 @@ import org.qortal.data.arbitrary.ArbitraryResourceCursor;
 import org.qortal.data.arbitrary.ArbitraryResourceData;
 import org.qortal.data.arbitrary.ArbitraryResourceMetadata;
 import org.qortal.data.arbitrary.ArbitraryResourceRepairCandidate;
+import org.qortal.data.arbitrary.ArbitraryResourceRepairProgress;
 import org.qortal.data.transaction.ArbitraryTransactionData;
 import org.qortal.data.transaction.TransactionData;
 import org.qortal.event.DataMonitorEvent;
@@ -124,6 +125,22 @@ public class ArbitraryDataManager extends Thread {
 
 	/** File in the data directory holding the persisted repair cursor. */
 	private static final String METADATA_REPAIR_CURSOR_FILE = "_metadata_repair_cursor";
+
+	/**
+	 * Whether a repair cycle is currently in progress, and the counters behind
+	 * {@link #getMetadataRepairProgress()}.
+	 * <p>
+	 * These are written only by the repair thread and read by the API, so they are volatile rather
+	 * than synchronised: a read that straddles two cycles reports mixed numbers, which is acceptable
+	 * for a progress dashboard and not worth locking the sweep for.
+	 */
+	private volatile boolean metadataRepairCycleRunning = false;
+	private volatile int lastRepairCycleExamined = 0;
+	private volatile int lastRepairCycleRepaired = 0;
+	private volatile long totalRepairExamined = 0L;
+	private volatile long totalRepairRepaired = 0L;
+	private volatile long lastRepairCycleCompleted = 0L;
+	private volatile long lastMetadataRepairTime = 0L;
 
 	private volatile Thread metadataRepairThread;
 	private volatile boolean metadataRepairThreadStarted = false;
@@ -612,6 +629,7 @@ public class ArbitraryDataManager extends Thread {
 						continue;
 					}
 
+					this.metadataRepairCycleRunning = true;
 					try {
 						final int repaired = repairMissingMetadataCacheRows(
 								METADATA_REPAIR_BATCH_LIMIT, METADATA_REPAIR_MAX_BATCHES);
@@ -620,6 +638,8 @@ public class ArbitraryDataManager extends Thread {
 						}
 					} catch (Exception e) {
 						LOGGER.error("Unable to run targeted metadata cache repair", e);
+					} finally {
+						this.metadataRepairCycleRunning = false;
 					}
 
 					Thread.sleep(METADATA_REPAIR_INTERVAL);
@@ -699,7 +719,11 @@ public class ArbitraryDataManager extends Thread {
 					if (hasLocalMetadata(tx)) {
 						// File is here but the DB row is missing - repair locally instead of refetching
 						ArbitraryDataCacheManager.getInstance().addToUpdateQueue(txData);
-						LOGGER.info("Queueing metadata cache repair for {}/{}/{} (local metadata file exists but no ArbitraryMetadataCache row)",
+						// WARN rather than INFO: this is a detected inconsistency between the local
+						// data directory and the database, not routine progress. It is repaired
+						// promptly, but a flood of these means the write path is failing and the log
+						// should say so without the operator having to enable debug logging.
+						LOGGER.warn("Queueing metadata cache repair for {}/{}/{} (local metadata file exists but no ArbitraryMetadataCache row)",
 								txData.getName(), txData.getService(), txData.getIdentifier());
 						continue;
 					}
@@ -978,7 +1002,40 @@ public class ArbitraryDataManager extends Thread {
 					examined, repaired, this.metadataRepairCursor == null ? "(end of backlog)" : this.metadataRepairCursor);
 		}
 
+		// Publish the cycle's numbers for the admin API. Recorded here rather than in the caller so
+		// that a cycle interrupted by shutdown still reports what it managed to do.
+		final long now = System.currentTimeMillis();
+		this.lastRepairCycleExamined = examined;
+		this.lastRepairCycleRepaired = repaired;
+		this.totalRepairExamined += examined;
+		this.totalRepairRepaired += repaired;
+		this.lastRepairCycleCompleted = now;
+		if (repaired > 0) {
+			this.lastMetadataRepairTime = now;
+		}
+
 		return repaired;
+	}
+
+	/**
+		* Snapshot of the repair sweep's position and throughput, for the admin API.
+		* <p>
+		* A sweep can legitimately take hours on a large backlog, so the question an operator actually
+		* asks is not "is it finished" but "is it moving". {@code lastCycleExamined} and
+		* {@code lastCycleRepaired} answer that: both should be non-zero while a backlog exists, and
+		* once {@code cursor} is {@code null} and the totals stop rising the sweep is idle.
+		*/
+	public ArbitraryResourceRepairProgress getMetadataRepairProgress() {
+		final ArbitraryResourceCursor cursor = this.metadataRepairCursor;
+		return new ArbitraryResourceRepairProgress(
+				this.metadataRepairCycleRunning,
+				cursor != null ? cursor.serialise() : null,
+				this.lastRepairCycleExamined,
+				this.lastRepairCycleRepaired,
+				this.totalRepairExamined,
+				this.totalRepairRepaired,
+				this.lastRepairCycleCompleted,
+				this.lastMetadataRepairTime);
 	}
 
 	/**

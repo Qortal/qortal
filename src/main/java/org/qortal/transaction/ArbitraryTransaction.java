@@ -329,8 +329,16 @@ public class ArbitraryTransaction extends Transaction {
 			repository.saveChanges();
 
 		} catch (Exception e) {
-			// Log and ignore all exceptions. The cache is updated from other places too, and can be rebuilt if needed.
-			LOGGER.info("Unable to update arbitrary caches", e);
+			// Log and ignore all exceptions. The cache is updated from other places too, and can be
+			// rebuilt if needed - but the failure is logged at WARN rather than INFO. Swallowing this
+			// at INFO is how a whole class of missing-row defects went unnoticed: the resource row
+			// and its metadata row are both written through here, so a persistent failure here
+			// leaves resources present but metadata-less, with no visible symptom except in search
+			// results. The repair sweep will pick the row up on its next pass.
+			LOGGER.warn("Unable to update arbitrary caches for {}/{}/{}: {}",
+					this.arbitraryTransactionData.getName(),
+					this.arbitraryTransactionData.getService(),
+					this.arbitraryTransactionData.getIdentifier(), e.getMessage(), e);
 		}
 	}
 
@@ -516,14 +524,29 @@ public class ArbitraryTransaction extends Transaction {
 								null);
 					}
 				} catch (IOException e) {
-					// Ignore, as we can add it again later
+					// The file is here but unreadable (truncated, permissions, I/O error). That is a
+					// real fault rather than the normal "not fetched yet" case, so it is logged loudly
+					// instead of being swallowed. The existing row is deliberately left in place: it is
+					// still the best information we have, and the repair sweep will rewrite it once the
+					// file can be read again.
+					LOGGER.warn("Unable to read local metadata file for resource {}/{}/{}: {}",
+							name, service.value, identifier, e.getMessage());
 				}
 			} else {
-				// We don't have a local copy of this metadata file, so delete it from the cache
-				// It will be re-added if the file later arrives via the network
-				ArbitraryResourceMetadata metadata = new ArbitraryResourceMetadata();
-				metadata.setArbitraryResourceData(arbitraryResourceData);
-				repository.getArbitraryRepository().delete(metadata);
+				// We don't have a local copy of this metadata file yet, but the latest transaction
+				// advertises a hash, so the resource does have metadata - we are just missing our copy
+				// of it.
+				//
+				// Deleting the cache row here conflated that with "the publisher withdrew the
+				// metadata", and the two need opposite handling. A withdrawn metadata hash is visible
+				// on the transaction and is handled above; a missing local file only means the row
+				// cannot currently be *refreshed*. Deleting it turned a transient gap - a file still
+				// being fetched, or a momentary disk problem - into the exact symptom this work set
+				// out to fix: a resource that renders with no metadata at all, indistinguishable from
+				// a broken cache. The row is therefore kept, and the sweep overwrites it when the file
+				// arrives.
+				LOGGER.debug("Local metadata file not present for resource {}/{}/{}; keeping existing cache row",
+						name, service.value, identifier);
 			}
 		}
 

@@ -198,6 +198,19 @@ public class ArbitraryResource {
 	@Operation(
 			summary = "Search arbitrary resources available on chain, optionally filtered by service.\n" +
 					"If default is set to true, only resources without identifiers will be returned.",
+			description = "Returns CURRENT RESOURCE STATE, not a transaction history. The resource "
+					+ "cache's primary key is (service, name, identifier), so there is exactly one row "
+					+ "per resource and it represents that resource's latest version. Publishing a new "
+					+ "version updates the row in place; it does not add a row.\n\n"
+					+ "This applies to mode=ALL as well. mode=ALL does NOT mean 'all versions' or 'all "
+					+ "transactions' - it means 'all resources', i.e. it does not collapse results to "
+					+ "one row per (name, service) the way mode=LATEST does. To retrieve version "
+					+ "history, use the transactions endpoints (GET /arbitrary/search or "
+					+ "GET /arbitrary/history), not the resource search.\n\n"
+					+ "The metadata object is only present when includemetadata=true AND the resource "
+					+ "has metadata with content. A resource whose latest transaction carries no "
+					+ "metadata hash has no metadata, by definition - a publisher removes metadata by "
+					+ "publishing a new version without it, and the older metadata is not resurrected.",
 			responses = {
 					@ApiResponse(
 							content = @Content(mediaType = MediaType.APPLICATION_JSON, schema = @Schema(implementation = ArbitraryResourceData.class))
@@ -216,7 +229,7 @@ public class ArbitraryResource {
 			@Parameter(description = "Prefix only (if true, only the beginning of fields are matched)") @QueryParam("prefix") Boolean prefixOnly,
 			@Parameter(description = "Exact match names only (if true, partial name matches are excluded)") @QueryParam("exactmatchnames") Boolean exactMatchNamesOnly,
 			@Parameter(description = "Default resources (without identifiers) only") @QueryParam("default") Boolean defaultResource,
-			@Parameter(description = "Search mode") @QueryParam("mode") SearchMode mode,
+			@Parameter(description = "Search mode. LATEST (default) returns one row per (name, service) - the newest resource for each name. ALL returns every resource, one row per (service, name, identifier). Neither mode returns multiple versions of a resource; see the operation description.") @QueryParam("mode") SearchMode mode,
 			@Parameter(description = "Min level") @QueryParam("minlevel") Integer minLevel,
 			@Parameter(description = "Filter names by list (exact matches only)") @QueryParam("namefilter") String nameListFilter,
 			@Parameter(description = "Include followed names only") @QueryParam("followedonly") Boolean followedOnly,
@@ -1925,6 +1938,74 @@ public String finalizeUpload(
 			return "true";
 		} catch (DataException e) {
 			throw ApiExceptionFactory.INSTANCE.createCustomException(request, ApiError.REPOSITORY_ISSUE, e.getMessage());
+		}
+	}
+
+	@POST
+	@Path("/resource/resync/{service}/{name}/{identifier}")
+	@Operation(
+			summary = "Re-derive one resource's cache rows from its transaction history",
+			description = "Targeted alternative to POST /arbitrary/resources/cache/rebuild, which "
+					+ "walks every named transaction on the chain. This re-runs the standard cache "
+					+ "write path for a single service/name/identifier and commits it, so it cannot "
+					+ "disagree with normal transaction processing about the row contents. If the "
+					+ "latest transaction advertises no metadata hash, the resource's metadata row is "
+					+ "deleted - that is the authoritative signal that the publisher withdrew it. If "
+					+ "no transaction exists for the resource at all, its cache row is removed.",
+			responses = {
+					@ApiResponse(
+							description = "true if a cache row exists for the resource afterwards",
+							content = @Content(
+									mediaType = MediaType.TEXT_PLAIN,
+									schema = @Schema(
+											type = "boolean"
+									)
+							)
+					)
+			}
+	)
+	@SecurityRequirement(name = "apiKey")
+	public boolean resyncResource(@HeaderParam(Security.API_KEY_HEADER) String apiKey,
+								  @PathParam("service") Service service,
+								  @PathParam("name") String name,
+								  @PathParam("identifier") String identifier) {
+		Security.checkApiCallAllowed(request);
+
+		try (final Repository repository = RepositoryManager.getRepository()) {
+			return ArbitraryDataCacheManager.getInstance().resyncResource(repository, service, name, identifier);
+		} catch (DataException e) {
+			throw ApiExceptionFactory.INSTANCE.createException(request, ApiError.REPOSITORY_ISSUE, e);
+		}
+	}
+
+	@POST
+	@Path("/resource/resync/{service}/{name}")
+	@Operation(
+			summary = "Re-derive a default resource's cache rows from its transaction history",
+			description = "Convenience form of the identifier-taking variant, for resources published "
+					+ "without an identifier.",
+			responses = {
+					@ApiResponse(
+							description = "true if a cache row exists for the resource afterwards",
+							content = @Content(
+									mediaType = MediaType.TEXT_PLAIN,
+									schema = @Schema(
+											type = "boolean"
+									)
+							)
+					)
+			}
+	)
+	@SecurityRequirement(name = "apiKey")
+	public boolean resyncDefaultResource(@HeaderParam(Security.API_KEY_HEADER) String apiKey,
+										 @PathParam("service") Service service,
+										 @PathParam("name") String name) {
+		Security.checkApiCallAllowed(request);
+
+		try (final Repository repository = RepositoryManager.getRepository()) {
+			return ArbitraryDataCacheManager.getInstance().resyncResource(repository, service, name, null);
+		} catch (DataException e) {
+			throw ApiExceptionFactory.INSTANCE.createException(request, ApiError.REPOSITORY_ISSUE, e);
 		}
 	}
 

@@ -719,10 +719,9 @@ public class HSQLDBArbitraryRepository implements ArbitraryRepository {
 
 			byte[] latestSignature = resultSet.getBytes(16);
 
-			if (Objects.equals(identifierResult, "default")) {
-				// Map "default" back to null. This is optional but probably less confusing than returning "default".
-				identifierResult = null;
-			}
+			// Map the stored "default" identifier back to null, through the single shared mapping so
+			// every read path agrees with every write path about what the default resource is.
+			identifierResult = ArbitraryResourceCache.fromStoredIdentifier(identifierResult);
 
 			ArbitraryResourceData arbitraryResourceData = new ArbitraryResourceData();
 			arbitraryResourceData.name = nameResult;
@@ -774,7 +773,7 @@ public class HSQLDBArbitraryRepository implements ArbitraryRepository {
 
 		bindParams.add(name.toLowerCase());
 		bindParams.add(service.value);
-		bindParams.add(identifier != null ? identifier : "default");
+		bindParams.add(ArbitraryResourceCache.toStoredIdentifier(identifier));
 
 		try (ResultSet resultSet = this.repository.checkedExecute(sql.toString(), bindParams.toArray())) {
 			if (resultSet == null)
@@ -887,7 +886,7 @@ public class HSQLDBArbitraryRepository implements ArbitraryRepository {
 					.append("< (CAST(? AS BIGINT), CAST(? AS VARCHAR(64)), CAST(? AS VARCHAR(64))) ");
 			bindParams.add(beforeCreated);
 			bindParams.add(beforeCursorName);
-			bindParams.add(beforeCursorIdentifier == null ? "default" : beforeCursorIdentifier);
+			bindParams.add(ArbitraryResourceCache.toStoredIdentifier(beforeCursorIdentifier));
 		}
 
 		// Descending so HSQLDB can walk the existing created_when index instead of sorting the
@@ -933,7 +932,7 @@ public class HSQLDBArbitraryRepository implements ArbitraryRepository {
 				String identifier = resultSet.getString(3);
 
 				ArbitraryResourceData resource = new ArbitraryResourceData(service, name,
-						Objects.equals(identifier, "default") ? null : identifier);
+						ArbitraryResourceCache.fromStoredIdentifier(identifier));
 				resource.created = resultSet.getLong(4);
 				resource.latestSignature = resultSet.getBytes(5);
 
@@ -967,7 +966,7 @@ public class HSQLDBArbitraryRepository implements ArbitraryRepository {
 		String sql = "SELECT 1 FROM ArbitraryMetadataCache WHERE service = ? AND name = ? AND identifier = ?";
 
 		try (ResultSet resultSet = this.repository.checkedExecute(sql, service.value, name,
-				identifier != null ? identifier : "default")) {
+				ArbitraryResourceCache.toStoredIdentifier(identifier))) {
 			return resultSet != null;
 		} catch (SQLException e) {
 			throw new DataException("Unable to check for arbitrary metadata in repository", e);
@@ -1022,9 +1021,7 @@ public class HSQLDBArbitraryRepository implements ArbitraryRepository {
 				if (tags.size() > 4) tag5 = tags.get(4);
 			}
 
-			// Identifiers are stored as "default" when null, matching the primary key used by
-			// hasArbitraryMetadata() and save(ArbitraryResourceMetadata).
-			String identifier = resource.identifier != null ? resource.identifier : "default";
+			String identifier = ArbitraryResourceCache.toStoredIdentifier(resource.identifier);
 
 			batchedObjects.add(new Object[] {
 					resource.service.value, resource.name, identifier, title, description, category,
@@ -1116,10 +1113,7 @@ public class HSQLDBArbitraryRepository implements ArbitraryRepository {
 
 				byte[] latestSignatureResult = resultSet.getBytes(16);
 
-				if (Objects.equals(identifierResult, "default")) {
-					// Map "default" back to null. This is optional but probably less confusing than returning "default".
-					identifierResult = null;
-				}
+				identifierResult = ArbitraryResourceCache.fromStoredIdentifier(identifierResult);
 
 				ArbitraryResourceData arbitraryResourceData = new ArbitraryResourceData();
 				arbitraryResourceData.name = nameResult;
@@ -1265,10 +1259,7 @@ public class HSQLDBArbitraryRepository implements ArbitraryRepository {
 
 				byte[] latestSignatureResult = resultSet.getBytes(16);
 
-				if (Objects.equals(identifierResult, "default")) {
-					// Map "default" back to null. This is optional but probably less confusing than returning "default".
-					identifierResult = null;
-				}
+				identifierResult = ArbitraryResourceCache.fromStoredIdentifier(identifierResult);
 
 				ArbitraryResourceData arbitraryResourceData = new ArbitraryResourceData();
 				arbitraryResourceData.name = nameResult;
@@ -1572,10 +1563,7 @@ public class HSQLDBArbitraryRepository implements ArbitraryRepository {
 
 				byte[] latestSignatureResult = resultSet.getBytes(16);
 
-				if (Objects.equals(identifierResult, "default")) {
-					// Map "default" back to null. This is optional but probably less confusing than returning "default".
-					identifierResult = null;
-				}
+				identifierResult = ArbitraryResourceCache.fromStoredIdentifier(identifierResult);
 
 				ArbitraryResourceData arbitraryResourceData = new ArbitraryResourceData();
 				arbitraryResourceData.name = nameResult;
@@ -1715,10 +1703,7 @@ public class HSQLDBArbitraryRepository implements ArbitraryRepository {
 				Long updated = resultSet.getLong(7);
 				byte[] latestSignatureResult = resultSet.getBytes(8);
 
-				if (Objects.equals(identifierResult, "default")) {
-					// Map "default" back to null. This is optional but probably less confusing than returning "default".
-					identifierResult = null;
-				}
+				identifierResult = ArbitraryResourceCache.fromStoredIdentifier(identifierResult);
 
 				ArbitraryResourceData arbitraryResourceData = new ArbitraryResourceData();
 				arbitraryResourceData.name = nameResult;
