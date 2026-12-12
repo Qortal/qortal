@@ -236,6 +236,9 @@ public class PirateChainACCTv3TradeBot implements AcctTradeBot {
 	 * @throws DataException
 	 */
 	public synchronized ResponseResult startResponse(Repository repository, ATData atData, ACCT acct, CrossChainTradeData crossChainTradeData, String entropy58, String receivingAddress) throws DataException {
+		if (!TradeBacking.currentOffer(repository, acct, crossChainTradeData))
+			return ResponseResult.INVALID_OFFER;
+
 		// Repeat the outer check under this lock: concurrent API requests may both have
 		// observed no attempt before the first one committed its durable funding intent.
 		if (repository.getCrossChainRepository().existsTradeWithAtExcludingStates(crossChainTradeData.qortalAtAddress, endStates))
@@ -273,6 +276,9 @@ public class PirateChainACCTv3TradeBot implements AcctTradeBot {
 			LOGGER.debug("Couldn't estimate PirateChain fees?");
 			return ResponseResult.NETWORK_ISSUE;
 		}
+
+		if (!TradeBacking.currentOffer(repository, acct, crossChainTradeData))
+			return ResponseResult.INVALID_OFFER;
 
 		tradeBotData.setFundingFee(p2shFee);
 		tradeBotData.setFundingOutputIndex(-1);
@@ -814,6 +820,8 @@ public class PirateChainACCTv3TradeBot implements AcctTradeBot {
 		// Send 'redeem' MESSAGE to AT using both secret
 		byte[] secretA = tradeBotData.getSecret();
 		String qortalReceivingAddress = Base58.encode(tradeBotData.getReceivingAccountInfo()); // Actually contains whole address, not just PKH
+		if (!TradeBacking.canRedeem(repository, tradeBotData))
+			return;
 		byte[] messageData = PirateChainACCTv3.buildRedeemMessage(secretA, qortalReceivingAddress);
 		String messageRecipient = tradeBotData.getAtAddress();
 
@@ -830,9 +838,8 @@ public class PirateChainACCTv3TradeBot implements AcctTradeBot {
 
 			// Reset repository state to prevent deadlock
 			repository.discardChanges();
-
 			if (messageTransaction.isSignatureValid()) {
-				ValidationResult result = messageTransaction.importAsUnconfirmed();
+				ValidationResult result = TradeBacking.submitRedemption(repository, tradeBotData, messageTransaction);
 
 				if (result != ValidationResult.OK) {
 					LOGGER.warn(() -> String.format("Unable to send MESSAGE to AT %s: %s", messageRecipient, result.name()));

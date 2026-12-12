@@ -260,6 +260,9 @@ public class BitcoinACCTv1TradeBot implements AcctTradeBot {
 	 * @throws DataException
 	 */
 	public ResponseResult startResponse(Repository repository, ATData atData, ACCT acct, CrossChainTradeData crossChainTradeData, String xprv58, String receivingAddress) throws DataException {
+		if (!TradeBacking.currentOffer(repository, acct, crossChainTradeData))
+			return ResponseResult.INVALID_OFFER;
+
 		byte[] tradePrivateKey = TradeBot.generateTradePrivateKey();
 		byte[] secretA = TradeBot.generateSecret();
 		byte[] hashOfSecretA = Crypto.hash160(secretA);
@@ -324,6 +327,9 @@ public class BitcoinACCTv1TradeBot implements AcctTradeBot {
 			LOGGER.debug("Unable to build P2SH-A funding transaction - lack of funds?");
 			return ResponseResult.BALANCE_ISSUE;
 		}
+
+		if (!TradeBacking.currentOffer(repository, acct, crossChainTradeData))
+			return ResponseResult.INVALID_OFFER;
 
 		try {
 			Bitcoin.getInstance().broadcastTransaction(p2shFundingTransaction);
@@ -805,6 +811,8 @@ public class BitcoinACCTv1TradeBot implements AcctTradeBot {
 					return;
 				}
 
+				if (!TradeBacking.canRedeem(repository, tradeBotData))
+					return;
 				bitcoin.broadcastTransaction(p2shFundingTransaction);
 				break;
 			}
@@ -966,6 +974,8 @@ public class BitcoinACCTv1TradeBot implements AcctTradeBot {
 		// Send 'redeem' MESSAGE to AT using both secrets
 		byte[] secretA = tradeBotData.getSecret();
 		String qortalReceivingAddress = Base58.encode(tradeBotData.getReceivingAccountInfo()); // Actually contains whole address, not just PKH
+		if (!TradeBacking.canRedeem(repository, tradeBotData))
+			return;
 		byte[] messageData = BitcoinACCTv1.buildRedeemMessage(secretA, secretB, qortalReceivingAddress);
 		String messageRecipient = tradeBotData.getAtAddress();
 
@@ -979,7 +989,7 @@ public class BitcoinACCTv1TradeBot implements AcctTradeBot {
 
 			// Reset repository state to prevent deadlock
 			repository.discardChanges();
-			ValidationResult result = messageTransaction.importAsUnconfirmed();
+			ValidationResult result = TradeBacking.submitRedemption(repository, tradeBotData, messageTransaction);
 
 			if (result != ValidationResult.OK) {
 				LOGGER.warn(() -> String.format("Unable to send MESSAGE to AT %s: %s", messageRecipient, result.name()));

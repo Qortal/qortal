@@ -23,6 +23,8 @@ public final class LocalTradeFunding {
     public static synchronized Map<String, Object> prepare(Repository repository, ACCT acct,
             CrossChainTradeData offer, String xpub, String receiveAddress, Bitcoiny coin)
             throws DataException, ForeignBlockchainException {
+        if (!TradeBacking.currentOffer(repository, acct, offer))
+            throw new IllegalArgumentException("Offer no longer backed");
         if (!acct.getClass().getSimpleName().endsWith("ACCTv3"))
             throw new IllegalArgumentException("Local funding requires ACCTv3");
         Long now = NTP.getTime();
@@ -66,6 +68,8 @@ public final class LocalTradeFunding {
         result.put("lockTime", data.getLockTimeA());
         result.put("refundPublicKeyHash", HashCode.fromBytes(data.getTradeForeignPublicKeyHash()).toString());
         result.put("hashOfSecret", HashCode.fromBytes(data.getHashOfSecret()).toString());
+        if (!TradeBacking.currentOffer(repository, acct, offer))
+            throw new IllegalArgumentException("Offer no longer backed");
         return result;
     }
 

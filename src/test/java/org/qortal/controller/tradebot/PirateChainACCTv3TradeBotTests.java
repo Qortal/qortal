@@ -1,5 +1,7 @@
 package org.qortal.controller.tradebot;
 
+import org.qortal.test.crosschain.FundedOfferFixture;
+
 import com.rust.litewalletjni.LiteWalletJni;
 import org.bitcoinj.core.Bech32;
 import org.json.JSONObject;
@@ -112,8 +114,8 @@ public class PirateChainACCTv3TradeBotTests extends Common {
 			data.qortalAtAddress = Common.getTestAccount(repository, "bob").getAddress();
 			data.creatorForeignPKH = new byte[33]; data.tradeTimeout = 60;
 			data.qortAmount = 100000000L; data.expectedForeignAmount = 100000000L;
-			assertEquals(AcctTradeBot.ResponseResult.OK, PirateChainACCTv3TradeBot.getInstance().startResponse(spy, null,
-					PirateChainACCTv3.getInstance(), data, Base58.encode(new byte[32]), Common.getTestAccount(repository, "alice").getAddress()));
+			FundedOfferFixture funded = new FundedOfferFixture(spy, PirateChainACCTv3.getInstance(), data);
+			assertEquals(AcctTradeBot.ResponseResult.OK, PirateChainACCTv3TradeBot.getInstance().startResponse(funded.repository, null, funded.acct, data, Base58.encode(new byte[32]), Common.getTestAccount(repository, "alice").getAddress()));
 			TradeBotData saved = repository.getCrossChainRepository().getAllTradeBotData().get(0);
 			assertEquals(Long.valueOf(20000L), saved.getFundingFee()); assertEquals(2, saved.getFundingOutputIndex());
 			assertEquals("ab".repeat(32), saved.getFundingTxid());
@@ -168,8 +170,8 @@ public class PirateChainACCTv3TradeBotTests extends Common {
 				data.creatorForeignPKH = new byte[33]; data.tradeTimeout = 60;
 				data.qortAmount = 100000000L; data.expectedForeignAmount = 100000000L;
 				try {
-					assertEquals(AcctTradeBot.ResponseResult.OK, PirateChainACCTv3TradeBot.getInstance().startResponse(spy, null,
-							PirateChainACCTv3.getInstance(), data, Base58.encode(new byte[32]), Common.getTestAccount(repository, "alice").getAddress()));
+					FundedOfferFixture funded = new FundedOfferFixture(spy, PirateChainACCTv3.getInstance(), data);
+					assertEquals(AcctTradeBot.ResponseResult.OK, PirateChainACCTv3TradeBot.getInstance().startResponse(funded.repository, null, funded.acct, data, Base58.encode(new byte[32]), Common.getTestAccount(repository, "alice").getAddress()));
 					assertFalse(crashDuringLookup);
 				} catch (AssertionError exit) {
 					if (!"Simulated process exit before output lookup".equals(exit.getMessage())) throw exit;
@@ -262,8 +264,8 @@ public class PirateChainACCTv3TradeBotTests extends Common {
 			data.qortalAtAddress = Common.getTestAccount(repository, "bob").getAddress();
 			data.creatorForeignPKH = new byte[33]; data.tradeTimeout = 60;
 			data.qortAmount = 100000000L; data.expectedForeignAmount = 100000000L;
-			assertEquals(AcctTradeBot.ResponseResult.NETWORK_ISSUE, PirateChainACCTv3TradeBot.getInstance().startResponse(
-					repository, null, PirateChainACCTv3.getInstance(), data, Base58.encode(new byte[32]),
+			FundedOfferFixture funded = new FundedOfferFixture(repository, PirateChainACCTv3.getInstance(), data);
+			assertEquals(AcctTradeBot.ResponseResult.NETWORK_ISSUE, PirateChainACCTv3TradeBot.getInstance().startResponse(funded.repository, null, funded.acct, data, Base58.encode(new byte[32]),
 					Common.getTestAccount(repository, "alice").getAddress()));
 		}
 		try (Repository reopened = RepositoryManager.getRepository()) {
@@ -368,9 +370,9 @@ public class PirateChainACCTv3TradeBotTests extends Common {
 			trade.tradeTimeout = 60;
 			trade.qortAmount = 100_000_000L;
 			trade.expectedForeignAmount = 500_000_000L;
+			FundedOfferFixture funded = new FundedOfferFixture(repository, PirateChainACCTv3.getInstance(), trade);
 			assertEquals(AcctTradeBot.ResponseResult.NETWORK_ISSUE,
-					PirateChainACCTv3TradeBot.getInstance().startResponse(repository, null,
-							PirateChainACCTv3.getInstance(), trade, Base58.encode(new byte[32]),
+					PirateChainACCTv3TradeBot.getInstance().startResponse(funded.repository, null, funded.acct, trade, Base58.encode(new byte[32]),
 							Common.getTestAccount(repository, "alice").getAddress()));
 			assertTrue("Failed funding must not leave an active buy", repository.getCrossChainRepository().getAllTradeBotData().isEmpty());
 		}
