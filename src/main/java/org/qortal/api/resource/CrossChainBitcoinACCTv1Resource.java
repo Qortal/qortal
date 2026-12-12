@@ -285,7 +285,8 @@ public class CrossChainBitcoinACCTv1Resource {
 			ATData atData = fetchAtDataWithChecking(repository, secretRequest.atAddress);
 			CrossChainTradeData crossChainTradeData = BitcoinACCTv1.getInstance().populateTradeData(repository, atData);
 
-			if (!TradeBacking.usable(atData, crossChainTradeData, AcctMode.TRADING))
+			if (!TradeBacking.usable(atData, crossChainTradeData, AcctMode.TRADING)
+					|| !TradeBacking.hasRedemptionWindow(repository, crossChainTradeData))
 				throw ApiExceptionFactory.INSTANCE.createException(request, ApiError.INVALID_CRITERIA);
 
 			String partnerAddress = Crypto.toAddress(partnerPublicKey);

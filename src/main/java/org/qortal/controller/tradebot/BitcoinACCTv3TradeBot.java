@@ -676,11 +676,8 @@ public class BitcoinACCTv3TradeBot implements AcctTradeBot {
 
 			// Reset repository state to prevent deadlock
 			repository.discardChanges();
-			if (!TradeBacking.canRedeem(repository, tradeBotData))
-				return;
-
 			if (messageTransaction.isSignatureValid()) {
-				ValidationResult result = messageTransaction.importAsUnconfirmed();
+				ValidationResult result = TradeBacking.submitRedemption(repository, tradeBotData, messageTransaction);
 
 				if (result != ValidationResult.OK) {
 					LOGGER.warn(() -> String.format("Unable to send MESSAGE to AT %s: %s", messageRecipient, result.name()));

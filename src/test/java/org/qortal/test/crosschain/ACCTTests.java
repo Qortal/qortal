@@ -18,6 +18,11 @@ import org.qortal.data.crosschain.CrossChainTradeData;
 import org.qortal.data.transaction.BaseTransactionData;
 import org.qortal.data.transaction.ATTransactionData;
 import org.qortal.data.crosschain.TradeBotData;
+import org.qortal.repository.BlockRepository;
+import org.qortal.transaction.Transaction.ValidationResult;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 import org.qortal.data.transaction.DeployAtTransactionData;
@@ -437,12 +442,34 @@ public abstract class ACCTTests extends Common {
 			when(buyer.getLockTimeA()).thenReturn(lockTimeA);
 			when(buyer.getHashOfSecret()).thenReturn(hashOfSecretA);
 			assertTrue(TradeBacking.canRedeem(repository, buyer));
+			// Simulate the tip advancing during proof of work, with an otherwise valid locked AT.
+			Repository late = spy(repository);
+			BlockRepository blocks = mock(BlockRepository.class);
+			doReturn(blocks).when(late).getBlockRepository();
+			CrossChainTradeData expected = getInstance().populateTradeData(repository, locked);
+			int deadline = expected.tradeRefundHeight;
+			when(blocks.getBlockchainHeight()).thenReturn(deadline - 4);
+			assertTrue(TradeBacking.canRedeem(late, buyer));
+			MessageTransaction withheld = mock(MessageTransaction.class);
+			for (int remaining : new int[] { 3, 2, 1, 0, -1 }) {
+				when(blocks.getBlockchainHeight()).thenReturn(deadline - remaining);
+				assertEquals(ValidationResult.INVALID_AT_TRANSACTION, TradeBacking.submitRedemption(late, buyer, withheld));
+				assertEquals(ValidationResult.INVALID_AT_TRANSACTION, TradeBacking.submitManualRedemption(
+						late, getInstance(), expected, partner.getAddress(), secretA, withheld));
+			}
+			verifyNoInteractions(withheld);
 			when(buyer.getHashOfSecret()).thenReturn(new byte[20]);
 			assertFalse(TradeBacking.canRedeem(repository, buyer));
 
-			// Send correct secret to AT, from correct account
-			messageData = buildRedeemMessage(secretA,  partner.getAddress());
-			messageTransaction = sendMessage(repository, partner, messageData, atAddress);
+			// Exercise the guarded bot import, then verify the actual settlement below.
+			when(buyer.getHashOfSecret()).thenReturn(hashOfSecretA);
+			messageData = buildRedeemMessage(secretA, partner.getAddress());
+			messageTransaction = prepareMessage(repository, partner, messageData, atAddress);
+			messageTransaction.sign(partner);
+			assertTrue(messageTransaction.isSignatureValid());
+			repository.discardChanges();
+			assertEquals(ValidationResult.OK, TradeBacking.submitRedemption(repository, buyer, messageTransaction));
+			BlockUtils.mintBlock(repository);
 
 			// AT should send funds in the next block
 			ATStateData preRedeemAtStateData = repository.getATRepository().getLatestATState(atAddress);
@@ -723,6 +750,13 @@ public abstract class ACCTTests extends Common {
 	}
 
 	protected MessageTransaction sendMessage(Repository repository, PrivateKeyAccount sender, byte[] data, String recipient) throws DataException {
+		MessageTransaction message = prepareMessage(repository, sender, data, recipient);
+		TransactionUtils.signAndMint(repository, message.getTransactionData(), sender);
+		return message;
+	}
+
+	private MessageTransaction prepareMessage(Repository repository, PrivateKeyAccount sender, byte[] data,
+			String recipient) throws DataException {
 		long txTimestamp = System.currentTimeMillis();
 		byte[] lastReference = sender.getLastReference();
 
@@ -744,8 +778,6 @@ public abstract class ACCTTests extends Common {
 
 		fee = messageTransaction.calcRecommendedFee();
 		messageTransactionData.setFee(fee);
-
-		TransactionUtils.signAndMint(repository, messageTransactionData, sender);
 
 		return messageTransaction;
 	}

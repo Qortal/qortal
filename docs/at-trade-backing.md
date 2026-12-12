@@ -24,6 +24,26 @@ a finished AT or a bot completion state by itself does not prove settlement.
 * WebSocket consumers should remove an UNAVAILABLE entry from the active
   order book. This notification is not a settlement event.
 
+## Redemption deadline
+
+Core requires a known Qortal refund height at least four blocks above the
+current tip before the buyer submits a redemption. At tip H, allow H+1 for
+inclusion, H+2 for AT execution and H+3 for one extra block of delay. The
+AT checks refunds first at the deadline, so H+4 is the earliest permitted
+refund height. This local margin cannot guarantee inclusion or finality.
+The foreign lock time is a separate check.
+
+After signing, the trade bot reads the AT again under the blockchain lock and
+holds that lock through submission. The manual Litecoin and Dogecoin v1
+endpoints also recheck under that lock. The Bitcoin v1 builder only returns
+bytes, so its check applies at build time. Never submit a stale redemption.
+
+Run the focused Core suite from the project root with JUnit enabled.
+
+```sh
+mvn -DskipJUnitTests=false -Dtest='PirateChainACCTv3TradeBotTests,PirateRecoveryStartupTests,PirateChainRefundTests,LocalWalletTests,TradeOffersBackingTests,TradeBackingTests,*ACCTv3Tests,*ACCTv1Tests' test
+```
+
 ## Release checks
 
 Build Core with `mvn package` and test on an isolated, synced node first.
