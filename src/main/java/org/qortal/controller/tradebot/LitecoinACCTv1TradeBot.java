@@ -251,6 +251,9 @@ public class LitecoinACCTv1TradeBot implements AcctTradeBot {
 	 * @throws DataException
 	 */
 	public ResponseResult startResponse(Repository repository, ATData atData, ACCT acct, CrossChainTradeData crossChainTradeData, String xprv58, String receivingAddress) throws DataException {
+		if (!TradeBacking.currentOffer(repository, acct, crossChainTradeData))
+			return ResponseResult.INVALID_OFFER;
+
 		byte[] tradePrivateKey = TradeBot.generateTradePrivateKey();
 		byte[] secretA = TradeBot.generateSecret();
 		byte[] hashOfSecretA = Crypto.hash160(secretA);
@@ -305,6 +308,9 @@ public class LitecoinACCTv1TradeBot implements AcctTradeBot {
 			LOGGER.debug("Unable to build P2SH-A funding transaction - lack of funds?");
 			return ResponseResult.BALANCE_ISSUE;
 		}
+
+		if (!TradeBacking.currentOffer(repository, acct, crossChainTradeData))
+			return ResponseResult.INVALID_OFFER;
 
 		try {
 			Litecoin.getInstance().broadcastTransaction(p2shFundingTransaction);
@@ -663,6 +669,8 @@ public class LitecoinACCTv1TradeBot implements AcctTradeBot {
 		// Send 'redeem' MESSAGE to AT using both secret
 		byte[] secretA = tradeBotData.getSecret();
 		String qortalReceivingAddress = Base58.encode(tradeBotData.getReceivingAccountInfo()); // Actually contains whole address, not just PKH
+		if (!TradeBacking.canRedeem(repository, tradeBotData))
+			return;
 		byte[] messageData = LitecoinACCTv1.buildRedeemMessage(secretA, qortalReceivingAddress);
 		String messageRecipient = tradeBotData.getAtAddress();
 
@@ -676,6 +684,9 @@ public class LitecoinACCTv1TradeBot implements AcctTradeBot {
 
 			// Reset repository state to prevent deadlock
 			repository.discardChanges();
+			if (!TradeBacking.canRedeem(repository, tradeBotData))
+				return;
+
 			ValidationResult result = messageTransaction.importAsUnconfirmed();
 
 			if (result != ValidationResult.OK) {

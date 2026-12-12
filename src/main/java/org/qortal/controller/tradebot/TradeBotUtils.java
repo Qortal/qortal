@@ -11,6 +11,7 @@ import org.qortal.crosschain.BitcoinyHtlcFees;
 import org.qortal.crosschain.BitcoinyHTLC;
 import org.qortal.crosschain.ForeignBlockchainException;
 import org.qortal.crypto.Crypto;
+import org.qortal.crosschain.TradeBacking;
 import org.qortal.data.crosschain.CrossChainTradeData;
 import org.qortal.data.crosschain.TradeBotData;
 import org.qortal.data.transaction.MessageTransactionData;
@@ -83,6 +84,17 @@ public class TradeBotUtils {
             String receiveAddress,
             String foreignKey,
             Bitcoiny bitcoiny) throws DataException {
+
+        java.util.Set<String> addresses = new java.util.HashSet<>();
+        if (crossChainTradeDataList.isEmpty())
+            return AcctTradeBot.ResponseResult.INVALID_OFFER;
+        for (CrossChainTradeData offer : crossChainTradeDataList)
+            if (offer == null || !addresses.add(offer.qortalAtAddress))
+                return AcctTradeBot.ResponseResult.INVALID_OFFER;
+
+        for (CrossChainTradeData offer : crossChainTradeDataList)
+            if (!TradeBacking.currentOffer(repository, acct, offer))
+                return AcctTradeBot.ResponseResult.INVALID_OFFER;
 
         // Check we have enough funds via foreignKey to fund P2SH to cover expectedForeignAmount
         long now = NTP.getTime();
@@ -163,6 +175,10 @@ public class TradeBotUtils {
             LOGGER.debug("Unable to build P2SH-A funding transaction - lack of funds?");
             return AcctTradeBot.ResponseResult.BALANCE_ISSUE;
         }
+
+        for (CrossChainTradeData offer : crossChainTradeDataList)
+            if (!TradeBacking.currentOffer(repository, acct, offer))
+                return AcctTradeBot.ResponseResult.INVALID_OFFER;
 
         try {
             bitcoiny.broadcastTransaction(p2shFundingTransaction);

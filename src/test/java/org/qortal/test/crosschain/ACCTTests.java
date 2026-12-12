@@ -9,12 +9,17 @@ import org.qortal.account.PrivateKeyAccount;
 import org.qortal.asset.Asset;
 import org.qortal.block.Block;
 import org.qortal.crosschain.ACCT;
+import org.qortal.crosschain.TradeBacking;
 import org.qortal.crosschain.AcctMode;
 import org.qortal.crypto.Crypto;
 import org.qortal.data.at.ATData;
 import org.qortal.data.at.ATStateData;
 import org.qortal.data.crosschain.CrossChainTradeData;
 import org.qortal.data.transaction.BaseTransactionData;
+import org.qortal.data.transaction.ATTransactionData;
+import org.qortal.data.crosschain.TradeBotData;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 import org.qortal.data.transaction.DeployAtTransactionData;
 import org.qortal.data.transaction.MessageTransactionData;
 import org.qortal.data.transaction.TransactionData;
@@ -404,6 +409,11 @@ public abstract class ACCTTests extends Common {
 			Account at = deployAtTransaction.getATAccount();
 			String atAddress = at.getAddress();
 
+			ATData initial = repository.getATRepository().fromATAddress(atAddress);
+			CrossChainTradeData offer = getInstance().populateTradeData(repository, initial);
+			assertEquals(redeemAmount, offer.qortAmount);
+			assertTrue(TradeBacking.currentOffer(repository, getInstance(), offer));
+
 			long partnersOfferMessageTransactionTimestamp = System.currentTimeMillis();
 			int lockTimeA = calcTestLockTimeA(partnersOfferMessageTransactionTimestamp);
 			int refundTimeout = calcRefundTimeout(partnersOfferMessageTransactionTimestamp, lockTimeA);
@@ -415,13 +425,34 @@ public abstract class ACCTTests extends Common {
 			// Give AT time to process message
 			BlockUtils.mintBlock(repository);
 
+			assertFalse(TradeBacking.currentOffer(repository, getInstance(), offer));
+			ATData locked = repository.getATRepository().fromATAddress(atAddress);
+			assertTrue(TradeBacking.usable(locked, getInstance().populateTradeData(repository, locked), AcctMode.TRADING));
+
+			TradeBotData buyer = mock(TradeBotData.class);
+			when(buyer.getAtAddress()).thenReturn(atAddress);
+			when(buyer.getQortAmount()).thenReturn(redeemAmount);
+			when(buyer.getForeignAmount()).thenReturn(foreignAmount);
+			when(buyer.getTradeNativeAddress()).thenReturn(partner.getAddress());
+			when(buyer.getLockTimeA()).thenReturn(lockTimeA);
+			when(buyer.getHashOfSecret()).thenReturn(hashOfSecretA);
+			assertTrue(TradeBacking.canRedeem(repository, buyer));
+			when(buyer.getHashOfSecret()).thenReturn(new byte[20]);
+			assertFalse(TradeBacking.canRedeem(repository, buyer));
+
 			// Send correct secret to AT, from correct account
 			messageData = buildRedeemMessage(secretA,  partner.getAddress());
 			messageTransaction = sendMessage(repository, partner, messageData, atAddress);
 
 			// AT should send funds in the next block
 			ATStateData preRedeemAtStateData = repository.getATRepository().getLatestATState(atAddress);
-			BlockUtils.mintBlock(repository);
+			Block settlement = BlockUtils.mintBlock(repository);
+			long paid = settlement.getTransactions().stream().map(tx -> tx.getTransactionData())
+					.filter(ATTransactionData.class::isInstance).map(ATTransactionData.class::cast)
+					.filter(tx -> atAddress.equals(tx.getATAddress()) && partner.getAddress().equals(tx.getRecipient()))
+					.filter(tx -> Long.valueOf(Asset.QORT).equals(tx.getAssetId()))
+					.mapToLong(ATTransactionData::getAmount).sum();
+			assertEquals(offer.qortAmount, paid);
 
 			describeAt(repository, atAddress);
 

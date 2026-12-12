@@ -29,6 +29,7 @@ import org.qortal.crosschain.ForeignBlockchain;
 import org.qortal.crosschain.PirateChain;
 import org.qortal.crosschain.SupportedBlockchain;
 import org.qortal.crypto.Crypto;
+import org.qortal.crosschain.TradeBacking;
 import org.qortal.data.at.ATData;
 import org.qortal.data.crosschain.CrossChainTradeData;
 import org.qortal.data.crosschain.TradeBotData;
@@ -119,7 +120,7 @@ public class CrossChainTradeBotResource {
                 Bitcoiny coin = (Bitcoiny) acct.getBlockchain();
                 org.qortal.crosschain.LocalWalletSupport.checkPublicKey(coin, data.xpub58, data.expectedChainId);
                 CrossChainTradeData offer = acct.populateTradeData(repository, at);
-                if (offer == null || offer.mode != AcctMode.OFFERING) throw new IllegalArgumentException();
+                if (!TradeBacking.usable(at, offer, AcctMode.OFFERING)) throw new IllegalArgumentException();
                 result.add(org.qortal.controller.tradebot.LocalTradeFunding.prepare(repository, acct, offer, data.xpub58, data.receivingAddress, coin));
             }
             return new org.qortal.api.model.crosschain.LocalWalletResponse(result);
@@ -178,7 +179,7 @@ public class CrossChainTradeBotResource {
 		if (tradeBotCreateRequest.foreignAmount < foreignBlockchain.getMinimumOrderAmount())
 			throw ApiExceptionFactory.INSTANCE.createException(request, ApiError.ORDER_SIZE_TOO_SMALL);
 
-		if (tradeBotCreateRequest.qortAmount <= 0 || tradeBotCreateRequest.fundingQortAmount <= 0)
+		if (!TradeBacking.covers(tradeBotCreateRequest.fundingQortAmount, tradeBotCreateRequest.qortAmount, 2))
 			throw ApiExceptionFactory.INSTANCE.createException(request, ApiError.ORDER_SIZE_TOO_SMALL);
 
 		final Long minLatestBlockTimestamp = NTP.getTime() - (60 * 60 * 1000L);
@@ -296,7 +297,7 @@ public class CrossChainTradeBotResource {
 			if (crossChainTradeData == null)
 				throw ApiExceptionFactory.INSTANCE.createException(request, ApiError.INVALID_ADDRESS);
 
-			if (crossChainTradeData.mode != AcctMode.OFFERING)
+			if (!TradeBacking.usable(atData, crossChainTradeData, AcctMode.OFFERING))
 				throw ApiExceptionFactory.INSTANCE.createException(request, ApiError.INVALID_CRITERIA);
 
 			// Check if there is a buy or a cancel request in progress for this trade
@@ -316,6 +317,9 @@ public class CrossChainTradeBotResource {
 			switch (result) {
 				case OK:
 					return "true";
+
+				case INVALID_OFFER:
+					throw ApiExceptionFactory.INSTANCE.createException(request, ApiError.INVALID_CRITERIA);
 
 				case BALANCE_ISSUE:
 					throw ApiExceptionFactory.INSTANCE.createException(request, ApiError.FOREIGN_BLOCKCHAIN_BALANCE_ISSUE);
@@ -380,7 +384,7 @@ public class CrossChainTradeBotResource {
 				if (crossChainTradeData == null)
 					throw ApiExceptionFactory.INSTANCE.createException(request, ApiError.INVALID_ADDRESS);
 
-				if (crossChainTradeData.mode != AcctMode.OFFERING)
+				if (!TradeBacking.usable(atData, crossChainTradeData, AcctMode.OFFERING))
 					throw ApiExceptionFactory.INSTANCE.createException(request, ApiError.INVALID_CRITERIA);
 
 				// Check if there is a buy or a cancel request in progress for this trade
@@ -409,6 +413,9 @@ public class CrossChainTradeBotResource {
 			switch (result) {
 				case OK:
 					return "true";
+
+				case INVALID_OFFER:
+					throw ApiExceptionFactory.INSTANCE.createException(request, ApiError.INVALID_CRITERIA);
 
 				case BALANCE_ISSUE:
 					throw ApiExceptionFactory.INSTANCE.createException(request, ApiError.FOREIGN_BLOCKCHAIN_BALANCE_ISSUE);

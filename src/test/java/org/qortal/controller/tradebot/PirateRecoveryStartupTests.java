@@ -1,5 +1,7 @@
 package org.qortal.controller.tradebot;
 
+import org.qortal.test.crosschain.FundedOfferFixture;
+
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -121,8 +123,8 @@ public class PirateRecoveryStartupTests extends Common {
             CrossChainTradeData data = new CrossChainTradeData();
             data.qortalAtAddress = Common.getTestAccount(repository, "bob").getAddress(); data.creatorForeignPKH = new byte[33];
             data.tradeTimeout = 60; data.qortAmount = 100000000L; data.expectedForeignAmount = 100000000L;
-            assertEquals(AcctTradeBot.ResponseResult.NETWORK_ISSUE, PirateChainACCTv3TradeBot.getInstance().startResponse(
-                    repository, null, PirateChainACCTv3.getInstance(), data, Base58.encode(new byte[32]),
+            FundedOfferFixture funded = new FundedOfferFixture(repository, PirateChainACCTv3.getInstance(), data);
+            assertEquals(AcctTradeBot.ResponseResult.NETWORK_ISSUE, PirateChainACCTv3TradeBot.getInstance().startResponse(funded.repository, null, funded.acct, data, Base58.encode(new byte[32]),
                     Common.getTestAccount(repository, "alice").getAddress()));
             assertTrue(Files.exists(directory.resolve("TradeBotStates.json")));
         }

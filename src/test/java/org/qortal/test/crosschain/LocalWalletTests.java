@@ -121,8 +121,9 @@ public class LocalWalletTests extends org.qortal.test.common.Common {
         offer.mode = AcctMode.OFFERING;
         String receiver = org.qortal.test.common.Common.getTestAccount(null, "alice").getAddress();
         try (org.qortal.repository.Repository repository = org.qortal.repository.RepositoryManager.getRepository()) {
-            Map<String, Object> first = org.qortal.controller.tradebot.LocalTradeFunding.prepare(repository, LitecoinACCTv3.getInstance(), offer, xpub, receiver, coin);
-            Map<String, Object> second = org.qortal.controller.tradebot.LocalTradeFunding.prepare(repository, LitecoinACCTv3.getInstance(), offer, xpub, receiver, coin);
+            FundedOfferFixture funded = new FundedOfferFixture(repository, LitecoinACCTv3.getInstance(), offer);
+            Map<String, Object> first = org.qortal.controller.tradebot.LocalTradeFunding.prepare(funded.repository, funded.acct, offer, xpub, receiver, coin);
+            Map<String, Object> second = org.qortal.controller.tradebot.LocalTradeFunding.prepare(funded.repository, funded.acct, offer, xpub, receiver, coin);
             assertEquals(first, second);
             assertEquals("100003090", first.get("amount"));
             assertEquals("3090", first.get("fundingReserve"));
