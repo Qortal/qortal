@@ -1,5 +1,6 @@
 package org.qortal.controller.arbitrary;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -21,6 +22,7 @@ import java.util.function.Function;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.qortal.arbitrary.ArbitraryDataFile;
+import org.qortal.arbitrary.metadata.ArbitraryDataTransactionMetadata;
 import org.qortal.controller.Controller;
 import org.qortal.data.arbitrary.ArbitraryFileListResponseInfo;
 import org.qortal.data.network.PeerData;
@@ -102,6 +104,7 @@ public class ArbitraryDataFileRequestThread {
         int peerIndex = 0;  // Persists across batches for fair round-robin distribution
         AtomicBoolean initialBatchSent = new AtomicBoolean(false);  // Track if initial batch has been sent
         volatile ArbitraryTransactionData transactionData = null;  // Cached transaction data to avoid repeated DB fetches
+        volatile ArbitraryDataChunkRequestOrder requestOrder = null;  // File order of the chunks, read once the metadata file is on disk
         volatile long lastUpdatedTime;  // Track when chunks were last added/modified
 
         SignatureBatch(String signature58, long firstSeenTime) {
@@ -370,6 +373,9 @@ public class ArbitraryDataFileRequestThread {
                                         // Queue message through PeerSendManager (same as batch system)
                                         PeerSendManagement.getInstance().getOrCreateSendManager(peer, true)
                                             .queueMessage(message, metadataHash58);
+                                        // So a retry from the batch asks another peer
+                                        arbitraryDataFileManager.recordChunkRequested(metadataHash58, signature58,
+                                            peer.getPeerData().getAddress().toString());
                                     } catch (MessageException e) {
                                         LOGGER.error("Failed to queue immediate metadata request for hash {}: {}", 
                                             metadataHash58, e.getMessage());
@@ -382,9 +388,10 @@ public class ArbitraryDataFileRequestThread {
                         }
                     }
                     
-                    // Remove metadata from response list so it's not added to batch
-                    responseInfoList.remove(0);
-                    
+                    // The metadata stays in the response list: the batch keeps it with every peer that
+                    // offered it, so a lost reply is asked again from another peer. Chunks wait for it
+                    // (see applyRequestOrder).
+
                 } catch (DataException e) {
                     LOGGER.warn("Error checking/requesting metadata file for {}: {}", signature58, e.getMessage());
                     // Continue anyway - let it go through normal batching if immediate send failed
@@ -394,6 +401,7 @@ public class ArbitraryDataFileRequestThread {
             // Instead of sending immediately, add chunks to batching system
             for(ArbitraryTransactionData data : arbitraryTransactionDataList ) {  // a file
                 String signature58 = Base58.encode(data.getSignature());
+                String metadataHash58 = data.getMetadataHash() != null ? Base58.encode(data.getMetadataHash()) : null;
                 List<ArbitraryFileListResponseInfo> responseInfoList = responseInfoBySignature58.get(signature58);
                 
                 if (responseInfoList == null || responseInfoList.isEmpty()) {
@@ -455,8 +463,11 @@ public class ArbitraryDataFileRequestThread {
                         continue; // Skip - don't let it get sent again
                     }
                     
-                    // Skip if already requesting (not in batch, but already sent/queued from a previous batch)
-                    if (arbitraryDataFileManager.arbitraryDataFileRequests.containsKey(fileHash)) {
+                    // Skip if already requesting (not in batch, but already sent/queued from a previous batch).
+                    // Not the metadata (usually requested just above): it goes into the batch even while
+                    // requested, so it can be retried; the batch never sends a hash that is in flight.
+                    if (arbitraryDataFileManager.arbitraryDataFileRequests.containsKey(fileHash)
+                            && !fileHash.equals(metadataHash58)) {
                         LOGGER.trace("Already requesting hash {} from another peer, skipping peer {}", fileHash, peer);
                         continue;
                     }
@@ -937,11 +948,71 @@ public class ArbitraryDataFileRequestThread {
     }
 
     /**
+     * Whether this resource's chunks are requested in file order (see applyRequestOrder).
+     * Applies to every resource for now; this is the one place to narrow it (e.g. to some services).
+     */
+    private static boolean isFileOrderWanted(ArbitraryTransactionData transactionData) {
+        return true;
+    }
+
+    /**
+     * Puts a resource's unrequested chunks into request order, in place: the metadata, then the last
+     * chunk, then the others in file order (ArbitraryDataChunkRequestOrder). The order comes from the
+     * metadata file, so until that is on disk only the metadata itself is left to request.
+     * Resources without metadata (a single chunk) keep the order they came in.
+     */
+    private void applyRequestOrder(SignatureBatch batch, ArbitraryTransactionData transactionData,
+                                   List<PendingChunk> unrequestedChunks, ArbitraryDataFileManager adfm) {
+        byte[] metadataHash = transactionData.getMetadataHash();
+        if (metadataHash == null || !isFileOrderWanted(transactionData)) {
+            return;
+        }
+        String metadataHash58 = Base58.encode(metadataHash);
+
+        ArbitraryDataChunkRequestOrder order = batch.requestOrder;
+        if (order == null) {
+            ArbitraryDataFile metadataFile;
+            try {
+                metadataFile = ArbitraryDataFile.fromHash58(metadataHash58, transactionData.getSignature());
+            } catch (DataException e) {
+                return;
+            }
+
+            if (!metadataFile.exists()) {
+                // Ask for nothing but the metadata until it is on disk
+                unrequestedChunks.removeIf(chunk -> !metadataHash58.equals(chunk.responseInfo.getHash58()));
+                return;
+            }
+
+            try {
+                ArbitraryDataTransactionMetadata metadata = new ArbitraryDataTransactionMetadata(metadataFile.getFilePath());
+                metadata.read();
+                order = ArbitraryDataChunkRequestOrder.fromMetadata(metadataHash58, metadata.getChunks());
+            } catch (IOException | DataException | RuntimeException e) {
+                // Probably still being written (files are saved in place): keep this tick's order, read it again next tick
+                LOGGER.debug("Unable to read metadata {} for the chunk order of {}: {}", metadataHash58, batch.signature58, e.getMessage());
+                return;
+            }
+            batch.requestOrder = order;
+            LOGGER.debug("Requesting chunks of {} in file order", batch.signature58);
+        }
+
+        // The metadata is on disk: if it came another way (e.g. the metadata protocol), don't request it again
+        if (batch.pendingChunks.remove(metadataHash58) != null) {
+            adfm.clearChunkReceived(metadataHash58, batch.signature58);
+        }
+        unrequestedChunks.removeIf(chunk -> metadataHash58.equals(chunk.responseInfo.getHash58()));
+
+        order.sort(unrequestedChunks, chunk -> chunk.responseInfo.getHash58());
+    }
+
+    /**
      * Send a batch of chunks for a signature, distributing across available peers.
      * Uses adaptive batch sizing based on peer RTT to prevent queue buildup.
      * Each peer gets up to maxChunks of DIFFERENT chunks (no duplicates).
      * Total sent can be maxChunks * numPeers.
      * For initial batch, prioritizes peers by hop count (hop 0 = best, directly connected).
+     * Chunks are taken in request order (see applyRequestOrder), so each peer gets the front-most ones.
      * 
      * @param batch the signature batch to process
      * @param requestedMaxChunks requested maximum number of chunks to send per peer (may be reduced adaptively)
@@ -982,7 +1053,10 @@ public class ArbitraryDataFileRequestThread {
         // Get all unrequested chunks
         List<PendingChunk> unrequestedChunks = batch.pendingChunks.values().stream()
                 .filter(chunk -> !adfm.arbitraryDataFileRequests.containsKey(chunk.responseInfo.getHash58()))
-                .collect(Collectors.toList());
+                .collect(Collectors.toCollection(ArrayList::new));
+
+        // Ask in file order, and for nothing but the metadata until the metadata is on disk
+        applyRequestOrder(batch, transactionData, unrequestedChunks, adfm);
 
         if (unrequestedChunks.isEmpty()) {
             return;

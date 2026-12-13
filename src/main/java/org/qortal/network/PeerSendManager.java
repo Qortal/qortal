@@ -666,8 +666,9 @@ public class PeerSendManager {
      * Internal helper class representing a message factory with priority and hash tracking.
      *
      * <p>This class tracks when a message was enqueued and its priority for ordering.
-     * The message itself is created lazily when needed. Messages are ordered first by 
-     * priority (lower number = higher priority), then FIFO by timestamp within same priority.
+     * The message itself is created lazily when needed. Messages are ordered first by
+     * priority (lower number = higher priority), then FIFO by timestamp within same priority,
+     * and messages queued in the same millisecond in the order they were queued.
      *
      * @since v5.0.2
      * @author Ice
@@ -675,8 +676,12 @@ public class PeerSendManager {
      * @updated v5.0.9 - Simplified to remove artificial timing delays
      */
     private static class TimedMessage implements Comparable<TimedMessage> {
+        // Queue order, to break ties between messages queued in the same millisecond
+        private static final AtomicLong SEQUENCE = new AtomicLong();
+
         private final MessageFactory messageFactory;
         final long timestamp;
+        final long sequence;
         final int priority;  // Lower number = higher priority (1 is best, 10 is worst)
         final String hash58;  // Hash for tracking (null for non-tracked messages)
 
@@ -693,6 +698,7 @@ public class PeerSendManager {
         TimedMessage(MessageFactory messageFactory, int priority, String hash58) {
             this.messageFactory = messageFactory;
             this.timestamp = System.currentTimeMillis();
+            this.sequence = SEQUENCE.getAndIncrement();
             this.priority = priority;
             this.hash58 = hash58;
         }
@@ -700,7 +706,8 @@ public class PeerSendManager {
         /**
          * Compares this TimedMessage with another for ordering in the priority queue.
          * Lower priority number = higher priority (1 is best, 10 is worst).
-         * If priorities are equal, earlier timestamp wins (FIFO).
+         * If priorities are equal, earlier timestamp wins (FIFO), and within the same
+         * millisecond the message queued first.
          *
          * @param other the other TimedMessage to compare
          * @return negative if this has higher priority, positive if lower, 0 if equal
@@ -713,7 +720,12 @@ public class PeerSendManager {
                 return priorityCompare;
             }
             // If same priority, earlier timestamp wins (FIFO within same priority)
-            return Long.compare(this.timestamp, other.timestamp);
+            int timestampCompare = Long.compare(this.timestamp, other.timestamp);
+            if (timestampCompare != 0) {
+                return timestampCompare;
+            }
+            // Same millisecond: queue order (otherwise the PriorityBlockingQueue returns ties in heap order)
+            return Long.compare(this.sequence, other.sequence);
         }
         
         /**
