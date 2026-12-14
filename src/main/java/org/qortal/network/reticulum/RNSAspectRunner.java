@@ -362,7 +362,7 @@ final class RNSAspectRunner {
         if (logInterfaceStatus) {
             // Log interface online status for diagnostics
             for (ConnectionInterface iface : Transport.getInstance().getInterfaces()) {
-                log.info("Interface '{}' online={}", iface.getInterfaceName(), iface.isOnline());
+                log.debug("Interface '{}' online={}", iface.getInterfaceName(), iface.isOnline());
             }
         }
         policy.evictOlderThan(FAILURE_STATE_MAX_AGE_MS);

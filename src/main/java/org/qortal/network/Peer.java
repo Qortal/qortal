@@ -84,6 +84,10 @@ public interface Peer {
         return address.isLoopbackAddress() || address.isLinkLocalAddress() || address.isSiteLocalAddress();
     }
     static boolean addressEquals(InetSocketAddress knownAddress, InetSocketAddress peerAddress) {
+        if (knownAddress == null || peerAddress == null) {
+            // Socket-less (Reticulum) peers have no address to compare
+            return false;
+        }
         if (knownAddress.getPort() != peerAddress.getPort()) {
             return false;
         }

@@ -222,4 +222,43 @@ class RNSAnnounceCodecTest {
         assertTrue(RNSAnnounceCodec.isUsableAdvertiseHost("192.0.2.10"));
         assertTrue(RNSAnnounceCodec.isUsableAdvertiseHost("2001:db8::1"));
     }
+
+    /** Reticulum 1.6+ announce stamp payload: [0xC1][flags][stamp:14][link cost:2]. */
+    private static byte[] withStampPayload(byte[] appData, byte firstStampByte) {
+        byte[] ext = new byte[2 + 14 + 2];
+        ext[0] = (byte) 0xC1;
+        ext[1] = 0x00;
+        Arrays.fill(ext, 2, 16, (byte) 0x7F);
+        // A stamp starting like a VERSION record ([0x01][len]) is what garbled the version before
+        ext[2] = firstStampByte;
+        ext[3] = 0x05;
+        ext[16] = 0x0C;
+        ext[17] = (byte) 0x80;
+        byte[] out = Arrays.copyOf(appData, appData.length + ext.length);
+        System.arraycopy(ext, 0, out, appData.length, ext.length);
+        return out;
+    }
+
+    @Test
+    void trailingStampPayloadIsIgnored() {
+        byte[] appData = withStampPayload(RNSAnnounceCodec.encode("6.1.9-abcdef0", "node.example.com", 4242),
+                RNSAnnounceCodec.TLV_VERSION);
+
+        AnnounceInfo info = RNSAnnounceCodec.decode(appData);
+
+        assertEquals("6.1.9-abcdef0", info.getVersion());
+        assertTrue(info.hasGateway());
+        assertEquals("node.example.com", info.getGatewayHost());
+        assertEquals(4242, info.getGatewayPort());
+    }
+
+    @Test
+    void trailingStampPayloadAfterVersionOnly() {
+        byte[] appData = withStampPayload(RNSAnnounceCodec.encode("6.1.9", null, 0), RNSAnnounceCodec.TLV_GATEWAY);
+
+        AnnounceInfo info = RNSAnnounceCodec.decode(appData);
+
+        assertEquals("6.1.9", info.getVersion());
+        assertFalse(info.hasGateway());
+    }
 }

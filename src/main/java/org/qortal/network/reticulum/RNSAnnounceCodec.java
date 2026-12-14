@@ -40,6 +40,13 @@ public final class RNSAnnounceCodec {
     static final byte[] QAN_MAGIC = { 'Q', 'A', 'N', '1' };
     static final byte TLV_VERSION = 0x01;
     static final byte TLV_GATEWAY = 0x02;
+    /**
+     * First byte of the announce stamp payload that Reticulum 1.6+ appends to appData
+     * ([0xC1][flags][stamp:14][link cost:2]). Library versions that don't strip it hand it to us
+     * after our records, so decoding stops here instead of reading stamp bytes as records. Never
+     * used as a QAN1 type.
+     */
+    static final int STAMP_PAYLOAD_MARKER = 0xC1;
 
     static final byte[] QGW_MAGIC = { 'Q', 'G', 'W', '1' };
     private static final int QGW_MIN_LEN = QGW_MAGIC.length + 1 /*hostLen*/ + 2 /*port*/;
@@ -115,6 +122,7 @@ public final class RNSAnnounceCodec {
         int p = QAN_MAGIC.length;
         while (p + 2 <= appData.length) {
             int type = appData[p] & 0xFF;
+            if (type == STAMP_PAYLOAD_MARKER) break; // Reticulum announce stamp, not ours
             int len = appData[p + 1] & 0xFF;
             int vStart = p + 2;
             if (vStart + len > appData.length) break; // truncated record
