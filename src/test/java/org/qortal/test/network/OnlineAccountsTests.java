@@ -27,6 +27,7 @@ import org.qortal.test.common.AccountUtils;
 import org.qortal.test.common.Common;
 import org.qortal.transform.Transformer;
 import org.qortal.utils.Base58;
+import org.qortal.utils.ByteArray;
 import org.qortal.utils.NTP;
 
 import java.io.ByteArrayOutputStream;
@@ -222,14 +223,15 @@ public class OnlineAccountsTests extends Common {
                 OnlineAccountData legacyAccount = new OnlineAccountData(onlineAccountsTimestamp, legacySignature, account.getPublicKey(), nonce);
                 OnlineAccountData v2Account = new OnlineAccountData(onlineAccountsTimestamp, v2Signature, account.getPublicKey(), nonce);
 
-                Map<Long, Set<OnlineAccountData>> currentOnlineAccounts = getCurrentOnlineAccounts();
-                currentOnlineAccounts.computeIfAbsent(onlineAccountsTimestamp, ignored -> ConcurrentHashMap.newKeySet()).add(legacyAccount);
+                Map<Long, Map<ByteArray, OnlineAccountData>> currentOnlineAccounts = getCurrentOnlineAccounts();
+                currentOnlineAccounts.computeIfAbsent(onlineAccountsTimestamp, ignored -> new ConcurrentHashMap<>())
+                        .put(ByteArray.wrap(legacyAccount.getPublicKey()), legacyAccount);
 
                 assertTrue("legacy online account should not be usable for V2 block height",
                         OnlineAccountsManager.getInstance().getOnlineAccounts(onlineAccountsTimestamp, nextBlockHeight).isEmpty());
 
                 currentOnlineAccounts.get(onlineAccountsTimestamp).clear();
-                currentOnlineAccounts.get(onlineAccountsTimestamp).add(v2Account);
+                currentOnlineAccounts.get(onlineAccountsTimestamp).put(ByteArray.wrap(v2Account.getPublicKey()), v2Account);
 
                 List<OnlineAccountData> onlineAccounts = OnlineAccountsManager.getInstance().getOnlineAccounts(onlineAccountsTimestamp, nextBlockHeight);
                 assertEquals(1, onlineAccounts.size());
@@ -261,8 +263,8 @@ public class OnlineAccountsTests extends Common {
                 OnlineAccountData legacyAccount = new OnlineAccountData(onlineAccountsTimestamp, legacySignature, account.getPublicKey(), nonce);
                 OnlineAccountData v2Account = new OnlineAccountData(onlineAccountsTimestamp, v2Signature, account.getPublicKey(), nonce);
 
-                Set<OnlineAccountData> onlineAccountsImportQueue = getOnlineAccountsImportQueue();
-                onlineAccountsImportQueue.add(legacyAccount);
+                Map<OnlineAccountData, OnlineAccountData> onlineAccountsImportQueue = getOnlineAccountsImportQueue();
+                onlineAccountsImportQueue.put(legacyAccount, legacyAccount);
 
                 OnlineAccountsV3Message onlineAccountsMessage = new OnlineAccountsV3Message(Collections.singletonList(v2Account));
                 FieldUtils.writeField(onlineAccountsMessage, "onlineAccounts", Collections.singletonList(v2Account), true);
@@ -270,7 +272,7 @@ public class OnlineAccountsTests extends Common {
                 OnlineAccountsManager.getInstance().onNetworkOnlineAccountsV3Message(null, onlineAccountsMessage);
 
                 assertEquals(1, onlineAccountsImportQueue.size());
-                OnlineAccountData queuedAccount = onlineAccountsImportQueue.iterator().next();
+                OnlineAccountData queuedAccount = onlineAccountsImportQueue.values().iterator().next();
                 assertTrue(Arrays.equals(account.getPublicKey(), queuedAccount.getPublicKey()));
                 assertArrayEquals(v2Signature, queuedAccount.getSignature());
             } finally {
@@ -290,13 +292,13 @@ public class OnlineAccountsTests extends Common {
     }
 
     @SuppressWarnings("unchecked")
-    private static Map<Long, Set<OnlineAccountData>> getCurrentOnlineAccounts() throws IllegalAccessException {
-        return (Map<Long, Set<OnlineAccountData>>) FieldUtils.readField(OnlineAccountsManager.getInstance(), "currentOnlineAccounts", true);
+    private static Map<Long, Map<ByteArray, OnlineAccountData>> getCurrentOnlineAccounts() throws IllegalAccessException {
+        return (Map<Long, Map<ByteArray, OnlineAccountData>>) FieldUtils.readField(OnlineAccountsManager.getInstance(), "currentOnlineAccounts", true);
     }
 
     @SuppressWarnings("unchecked")
-    private static Set<OnlineAccountData> getOnlineAccountsImportQueue() throws IllegalAccessException {
-        return (Set<OnlineAccountData>) FieldUtils.readField(OnlineAccountsManager.getInstance(), "onlineAccountsImportQueue", true);
+    private static Map<OnlineAccountData, OnlineAccountData> getOnlineAccountsImportQueue() throws IllegalAccessException {
+        return (Map<OnlineAccountData, OnlineAccountData>) FieldUtils.readField(OnlineAccountsManager.getInstance(), "onlineAccountsImportQueue", true);
     }
 
     @SuppressWarnings("unchecked")

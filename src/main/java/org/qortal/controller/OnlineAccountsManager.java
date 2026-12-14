@@ -26,6 +26,7 @@ import org.qortal.repository.RepositoryManager;
 import org.qortal.settings.Settings;
 import org.qortal.transform.Transformer;
 import org.qortal.utils.Base58;
+import org.qortal.utils.ByteArray;
 import org.qortal.utils.Groups;
 import org.qortal.utils.NTP;
 import org.qortal.utils.NamedThreadFactory;
@@ -92,12 +93,12 @@ public class OnlineAccountsManager {
     private final ScheduledExecutorService executor = Executors.newScheduledThreadPool(4, new NamedThreadFactory("OnlineAccounts", Thread.NORM_PRIORITY));
     private volatile boolean isStopping = false;
 
-    private final Set<OnlineAccountData> onlineAccountsImportQueue = ConcurrentHashMap.newKeySet();
+    private final Map<OnlineAccountData, OnlineAccountData> onlineAccountsImportQueue = new ConcurrentHashMap<>();
 
     /**
-     * Cache of 'current' online accounts, keyed by timestamp
+     * Cache of 'current' online accounts, keyed by timestamp, then reward-share public key.
      */
-    private final Map<Long, Set<OnlineAccountData>> currentOnlineAccounts = new ConcurrentHashMap<>();
+    private final Map<Long, Map<ByteArray, OnlineAccountData>> currentOnlineAccounts = new ConcurrentHashMap<>();
     /**
      * Cache of hash-summary of 'current' online accounts, keyed by timestamp, then leading byte of public key.
      */
@@ -288,22 +289,26 @@ public class OnlineAccountsManager {
             // Imported online accounts are candidates for the next block, so validate against that height.
             int nextBlockHeight = blockHeight + 1;
 
-            List<String> mintingGroupMemberAddresses
-                = Groups.getAllMembers(
-                    repository.getGroupRepository(),
-                    Groups.getGroupIdsToMint(BlockChain.getInstance(), nextBlockHeight)
+            Set<String> mintingGroupMemberAddresses = new HashSet<>(
+                    Groups.getAllMembers(
+                            repository.getGroupRepository(),
+                            Groups.getGroupIdsToMint(BlockChain.getInstance(), nextBlockHeight)
+                    )
             );
 
-            for (OnlineAccountData onlineAccountData : this.onlineAccountsImportQueue) {
+            for (OnlineAccountData onlineAccountData : this.onlineAccountsImportQueue.values()) {
                 if (isStopping)
                     return;
 
                 // Skip only if the cached entry is valid for the signature scheme active at the next block.
-                Set<OnlineAccountData> onlineAccounts = this.currentOnlineAccounts.get(onlineAccountData.getTimestamp());
-                if (onlineAccounts != null && onlineAccounts.contains(onlineAccountData)
-                        && onlineAccounts.stream().anyMatch(existingAccount -> existingAccount.equals(onlineAccountData) && isSignatureValidForHeight(existingAccount, nextBlockHeight))) {
+                Map<ByteArray, OnlineAccountData> onlineAccounts = this.currentOnlineAccounts.get(onlineAccountData.getTimestamp());
+                OnlineAccountData existingAccount = onlineAccounts != null
+                        ? onlineAccounts.get(ByteArray.wrap(onlineAccountData.getPublicKey()))
+                        : null;
+                if (existingAccount != null && existingAccount.equals(onlineAccountData)
+                        && isSignatureValidForHeight(existingAccount, nextBlockHeight)) {
                     // We have already validated this online account
-                    onlineAccountsImportQueue.remove(onlineAccountData);
+                    onlineAccountsImportQueue.remove(onlineAccountData, onlineAccountData);
                     continue;
                 }
 
@@ -326,7 +331,9 @@ public class OnlineAccountsManager {
                 LOGGER.debug("Merging {} validated online accounts from import queue", onlineAccountsToAdd.size());
                 addAccounts(onlineAccountsToAdd);
             }
-            onlineAccountsImportQueue.removeAll(onlineAccountsToRemove);
+            for (OnlineAccountData processedAccount : onlineAccountsToRemove) {
+                onlineAccountsImportQueue.remove(processedAccount, processedAccount);
+            }
         }
     }
 
@@ -345,22 +352,14 @@ public class OnlineAccountsManager {
         }
 
         // New online account data has a nonce value, so check if there is any existing data to compare against
-        Set<OnlineAccountData> existingOnlineAccountsForTimestamp = this.currentOnlineAccounts.get(onlineAccountData.getTimestamp());
+        Map<ByteArray, OnlineAccountData> existingOnlineAccountsForTimestamp = this.currentOnlineAccounts.get(onlineAccountData.getTimestamp());
         if (existingOnlineAccountsForTimestamp == null) {
             // No existing online accounts data with this timestamp yet
             return false;
         }
 
-        // Check if a duplicate entry exists
-        OnlineAccountData existingOnlineAccountData = null;
-        for (OnlineAccountData existingAccount : existingOnlineAccountsForTimestamp) {
-            if (existingAccount.equals(onlineAccountData)) {
-                // Found existing online account data
-                existingOnlineAccountData = existingAccount;
-                break;
-            }
-        }
-
+        // Check if an entry for this public key already exists (O(1))
+        OnlineAccountData existingOnlineAccountData = existingOnlineAccountsForTimestamp.get(ByteArray.wrap(onlineAccountData.getPublicKey()));
         if (existingOnlineAccountData == null) {
             // No existing online accounts data, so nothing to compare
             return false;
@@ -389,7 +388,7 @@ public class OnlineAccountsManager {
         return inplaceArray;
     }
 
-    private static boolean isValidCurrentAccount(Repository repository, List<String> mintingGroupMemberAddresses, OnlineAccountData onlineAccountData, int blockHeight) throws DataException {
+    private static boolean isValidCurrentAccount(Repository repository, Set<String> mintingGroupMemberAddresses, OnlineAccountData onlineAccountData, int blockHeight) throws DataException {
         final Long now = NTP.getTime();
         if (now == null)
             return false;
@@ -490,34 +489,55 @@ public class OnlineAccountsManager {
 
         for (var entry : hashesToRebuild.entrySet()) {
             Long timestamp = entry.getKey();
+            Set<Byte> leadingBytesToRebuild = entry.getValue();
 
             LOGGER.trace(() -> String.format("Rehashing for timestamp %d and leading bytes %s",
                             timestamp,
-                            entry.getValue().stream().sorted(Byte::compareUnsigned).map(leadingByte -> String.format("%02x", leadingByte)).collect(Collectors.joining(", "))
+                            leadingBytesToRebuild.stream().sorted(Byte::compareUnsigned).map(leadingByte -> String.format("%02x", leadingByte)).collect(Collectors.joining(", "))
                     )
             );
 
-            for (Byte leadingByte : entry.getValue()) {
-                byte[] pubkeyHash = currentOnlineAccounts.get(timestamp).stream()
-                        .map(OnlineAccountData::getPublicKey)
-                        .filter(publicKey -> leadingByte == publicKey[0])
-                        .reduce(null, OnlineAccountsManager::xorByteArrayInPlace);
+            // Rebuild all modified leading-byte buckets for this timestamp in a single O(N) pass
+            // instead of scanning the full account set once per leading byte (O(B * N)).
+            Map<Byte, byte[]> rebuiltHashes = new HashMap<>(leadingBytesToRebuild.size() * 2);
+            Map<Byte, Integer> rebuiltCounts = LOGGER.isTraceEnabled() ? new HashMap<>(leadingBytesToRebuild.size() * 2) : null;
 
-                currentOnlineAccountsHashes.computeIfAbsent(timestamp, k -> new ConcurrentHashMap<>()).put(leadingByte, pubkeyHash);
+            Map<ByteArray, OnlineAccountData> accountsForTimestamp = currentOnlineAccounts.get(timestamp);
+            if (accountsForTimestamp != null) {
+                for (OnlineAccountData account : accountsForTimestamp.values()) {
+                    byte[] publicKey = account.getPublicKey();
+                    byte leadingByte = publicKey[0];
+                    if (!leadingBytesToRebuild.contains(leadingByte))
+                        continue;
 
-                LOGGER.trace(() -> String.format("Rebuilt hash %s for timestamp %d and leading byte %02x using %d public keys",
-                        HashCode.fromBytes(pubkeyHash),
-                        timestamp,
-                        leadingByte,
-                        currentOnlineAccounts.get(timestamp).stream()
-                                .map(OnlineAccountData::getPublicKey)
-                                .filter(publicKey -> leadingByte == publicKey[0])
-                                .count()
-                ));
+                    rebuiltHashes.compute(leadingByte, (k, v) -> xorByteArrayInPlace(v, publicKey));
+                    if (rebuiltCounts != null)
+                        rebuiltCounts.merge(leadingByte, 1, Integer::sum);
+                }
+            }
+
+            Map<Byte, byte[]> hashesForTimestamp = currentOnlineAccountsHashes.computeIfAbsent(timestamp, k -> new ConcurrentHashMap<>());
+            for (Byte leadingByte : leadingBytesToRebuild) {
+                byte[] pubkeyHash = rebuiltHashes.get(leadingByte);
+                if (pubkeyHash != null) {
+                    hashesForTimestamp.put(leadingByte, pubkeyHash);
+                } else {
+                    hashesForTimestamp.remove(leadingByte);
+                }
+
+                if (rebuiltCounts != null) {
+                    final int count = rebuiltCounts.getOrDefault(leadingByte, 0);
+                    LOGGER.trace(() -> String.format("Rebuilt hash %s for timestamp %d and leading byte %02x using %d public keys",
+                            pubkeyHash != null ? HashCode.fromBytes(pubkeyHash) : "null",
+                            timestamp,
+                            leadingByte,
+                            count
+                    ));
+                }
             }
         }
 
-        LOGGER.trace(String.format("we have online accounts for timestamps: %s", String.join(", ", this.currentOnlineAccounts.keySet().stream().map(l -> Long.toString(l)).collect(Collectors.joining(", ")))));
+        LOGGER.trace(() -> String.format("we have online accounts for timestamps: %s", String.join(", ", this.currentOnlineAccounts.keySet().stream().map(l -> Long.toString(l)).collect(Collectors.joining(", ")))));
 
         return true;
     }
@@ -525,15 +545,19 @@ public class OnlineAccountsManager {
     private boolean addAccount(OnlineAccountData onlineAccountData) {
         byte[] rewardSharePublicKey = onlineAccountData.getPublicKey();
         long onlineAccountTimestamp = onlineAccountData.getTimestamp();
+        ByteArray publicKeyKey = ByteArray.wrap(rewardSharePublicKey);
 
-        Set<OnlineAccountData> onlineAccounts = this.currentOnlineAccounts.computeIfAbsent(onlineAccountTimestamp, k -> ConcurrentHashMap.newKeySet());
+        Map<ByteArray, OnlineAccountData> onlineAccounts = this.currentOnlineAccounts.computeIfAbsent(onlineAccountTimestamp, k -> new ConcurrentHashMap<>());
 
         boolean isSuperiorEntry = isOnlineAccountsDataSuperior(onlineAccountData);
-        if (isSuperiorEntry)
-            // Remove existing inferior entry so it can be re-added below (it's likely the existing copy is missing a nonce value)
-            onlineAccounts.removeIf(a -> Arrays.equals(a.getPublicKey(), onlineAccountData.getPublicKey()));
-
-        boolean isNewEntry = onlineAccounts.add(onlineAccountData);
+        boolean isNewEntry;
+        if (isSuperiorEntry) {
+            onlineAccounts.put(publicKeyKey, onlineAccountData);
+            isNewEntry = true;
+        } else {
+            OnlineAccountData existing = onlineAccounts.putIfAbsent(publicKeyKey, onlineAccountData);
+            isNewEntry = (existing == null);
+        }
 
         if (isNewEntry)
             LOGGER.trace(() -> String.format("Added online account %s with timestamp %d", Base58.encode(rewardSharePublicKey), onlineAccountTimestamp));
@@ -544,11 +568,11 @@ public class OnlineAccountsManager {
     }
 
     private void removeCurrentOnlineAccount(OnlineAccountData onlineAccountData) {
-        Set<OnlineAccountData> onlineAccounts = this.currentOnlineAccounts.get(onlineAccountData.getTimestamp());
+        Map<ByteArray, OnlineAccountData> onlineAccounts = this.currentOnlineAccounts.get(onlineAccountData.getTimestamp());
         if (onlineAccounts == null)
             return;
 
-        onlineAccounts.removeIf(account -> Arrays.equals(account.getPublicKey(), onlineAccountData.getPublicKey()));
+        onlineAccounts.remove(ByteArray.wrap(onlineAccountData.getPublicKey()));
     }
 
     private static boolean isSignatureValidForHeight(OnlineAccountData onlineAccountData, int blockHeight) {
@@ -704,11 +728,9 @@ public class OnlineAccountsManager {
                 byte[] publicKey = Crypto.toPublicKey(privateKey);
 
                 // Reuse an existing entry only if its signature scheme is valid for the next block.
-                Set<OnlineAccountData> onlineAccounts = this.currentOnlineAccounts.computeIfAbsent(onlineAccountsTimestamp, k -> ConcurrentHashMap.newKeySet());
-                OnlineAccountData existingAccount = onlineAccounts.stream()
-                        .filter(a -> Arrays.equals(a.getPublicKey(), publicKey))
-                        .findFirst()
-                        .orElse(null);
+                Map<ByteArray, OnlineAccountData> onlineAccounts = this.currentOnlineAccounts.computeIfAbsent(onlineAccountsTimestamp, k -> new ConcurrentHashMap<>());
+                ByteArray publicKeyKey = ByteArray.wrap(publicKey);
+                OnlineAccountData existingAccount = onlineAccounts.get(publicKeyKey);
 
                 if (existingAccount != null && isSignatureValidForHeight(existingAccount, nextBlockHeight)) {
                     this.hasOurOnlineAccounts = true;
@@ -754,7 +776,7 @@ public class OnlineAccountsManager {
                 // Make sure to verify before adding
                 if (verifyMemoryPoW(ourOnlineAccountData, null)) {
                     // Replace stale legacy/V2 variants with the newly generated signature.
-                    onlineAccounts.removeIf(a -> Arrays.equals(a.getPublicKey(), publicKey));
+                    onlineAccounts.remove(publicKeyKey);
                     ourOnlineAccounts.add(ourOnlineAccountData);
                 } else {
                     LOGGER.warn("Computed nonce failed local verification for account {} timestamp {} nonce {} (difficulty {}, buffer {})",
@@ -772,8 +794,9 @@ public class OnlineAccountsManager {
 
             if (!hasInfoChanged) {
                 if (!ourOnlineAccounts.isEmpty()) {
-                    long matchingCount = this.currentOnlineAccounts.getOrDefault(onlineAccountsTimestamp, Collections.emptySet()).stream()
-                            .filter(a -> ourOnlineAccounts.stream().anyMatch(our -> Arrays.equals(our.getPublicKey(), a.getPublicKey())))
+                    Map<ByteArray, OnlineAccountData> cachedForTimestamp = this.currentOnlineAccounts.getOrDefault(onlineAccountsTimestamp, Collections.emptyMap());
+                    long matchingCount = ourOnlineAccounts.stream()
+                            .filter(our -> cachedForTimestamp.containsKey(ByteArray.wrap(our.getPublicKey())))
                             .count();
                     LOGGER.info("No online-account cache update for timestamp {} despite {} locally verified account(s); matching pubkey entries currently in cache: {}",
                             onlineAccountsTimestamp, ourOnlineAccounts.size(), matchingCount);
@@ -886,9 +909,13 @@ public class OnlineAccountsManager {
      */
     // Block::mint() - only wants online accounts with (online) timestamp that matches block's (online) timestamp so they can be added to new block
     public List<OnlineAccountData> getOnlineAccounts(long onlineTimestamp) {
-        LOGGER.debug(String.format("caller's timestamp: %d, our timestamps: %s", onlineTimestamp, String.join(", ", this.currentOnlineAccounts.keySet().stream().map(l -> Long.toString(l)).collect(Collectors.joining(", ")))));
+        LOGGER.debug(() -> String.format("caller's timestamp: %d, our timestamps: %s", onlineTimestamp, String.join(", ", this.currentOnlineAccounts.keySet().stream().map(l -> Long.toString(l)).collect(Collectors.joining(", ")))));
 
-        return new ArrayList<>(Set.copyOf(this.currentOnlineAccounts.getOrDefault(onlineTimestamp, Collections.emptySet())));
+        Map<ByteArray, OnlineAccountData> accountsForTimestamp = this.currentOnlineAccounts.get(onlineTimestamp);
+        if (accountsForTimestamp == null || accountsForTimestamp.isEmpty())
+            return Collections.emptyList();
+
+        return new ArrayList<>(accountsForTimestamp.values());
     }
 
     /**
@@ -924,14 +951,19 @@ public class OnlineAccountsManager {
      * Typically called by {@link Block#areOnlineAccountsValid()}
      */
     public void removeKnown(Set<OnlineAccountData> blocksOnlineAccounts, Long timestamp) {
-        Set<OnlineAccountData> onlineAccounts = this.currentOnlineAccounts.get(timestamp);
+        Map<ByteArray, OnlineAccountData> onlineAccounts = this.currentOnlineAccounts.get(timestamp);
+        if (onlineAccounts != null) {
+            blocksOnlineAccounts.removeIf(account -> {
+                OnlineAccountData existing = onlineAccounts.get(ByteArray.wrap(account.getPublicKey()));
+                return existing != null && existing.equals(account);
+            });
+            return;
+        }
 
         // If not 'current' timestamp - try block cache instead
-        if (onlineAccounts == null)
-            onlineAccounts = this.latestBlocksOnlineAccounts.get(timestamp);
-
-        if (onlineAccounts != null)
-            blocksOnlineAccounts.removeAll(onlineAccounts);
+        Set<OnlineAccountData> cachedBlockAccounts = this.latestBlocksOnlineAccounts.get(timestamp);
+        if (cachedBlockAccounts != null)
+            blocksOnlineAccounts.removeAll(cachedBlockAccounts);
     }
 
     /**
@@ -993,7 +1025,7 @@ public class OnlineAccountsManager {
 
             if (peersInnerMap == null) {
                 // Peer doesn't have this timestamp, so if it's valid (i.e. not too old) then we'd have to send all of ours
-                Set<OnlineAccountData> timestampsOnlineAccounts = this.currentOnlineAccounts.getOrDefault(timestamp, Collections.emptySet());
+                Collection<OnlineAccountData> timestampsOnlineAccounts = this.currentOnlineAccounts.getOrDefault(timestamp, Collections.emptyMap()).values();
                 outgoingOnlineAccounts.addAll(timestampsOnlineAccounts);
 
                 LOGGER.trace(() -> String.format("Going to send all %d online accounts for timestamp %d", timestampsOnlineAccounts.size(), timestamp));
@@ -1013,19 +1045,22 @@ public class OnlineAccountsManager {
                     }
                 }
 
-                int beforeAddSize = outgoingOnlineAccounts.size();
+                if (!outgoingLeadingBytes.isEmpty()) {
+                    int beforeAddSize = outgoingOnlineAccounts.size();
 
-                this.currentOnlineAccounts.getOrDefault(timestamp, Collections.emptySet()).stream()
-                        .filter(account -> outgoingLeadingBytes.contains(account.getPublicKey()[0]))
-                        .forEach(outgoingOnlineAccounts::add);
+                    for (OnlineAccountData account : this.currentOnlineAccounts.getOrDefault(timestamp, Collections.emptyMap()).values()) {
+                        if (outgoingLeadingBytes.contains(account.getPublicKey()[0]))
+                            outgoingOnlineAccounts.add(account);
+                    }
 
-                if (outgoingOnlineAccounts.size() > beforeAddSize)
-                    LOGGER.trace(String.format("Going to send %d online accounts for timestamp %d and leading bytes %s",
-                            outgoingOnlineAccounts.size() - beforeAddSize,
-                            timestamp,
-                            outgoingLeadingBytes.stream().sorted(Byte::compareUnsigned).map(leadingByte -> String.format("%02x", leadingByte)).collect(Collectors.joining(", "))
-                            )
-                    );
+                    if (outgoingOnlineAccounts.size() > beforeAddSize)
+                        LOGGER.trace(() -> String.format("Going to send %d online accounts for timestamp %d and leading bytes %s",
+                                outgoingOnlineAccounts.size() - beforeAddSize,
+                                timestamp,
+                                outgoingLeadingBytes.stream().sorted(Byte::compareUnsigned).map(leadingByte -> String.format("%02x", leadingByte)).collect(Collectors.joining(", "))
+                                )
+                        );
+                }
             }
         }
 
@@ -1053,17 +1088,24 @@ public class OnlineAccountsManager {
         // Add any online accounts to the queue that aren't already present
         for (OnlineAccountData onlineAccountData : peersOnlineAccounts) {
 
-            Set<OnlineAccountData> onlineAccounts = this.currentOnlineAccounts.computeIfAbsent(onlineAccountData.getTimestamp(), k -> ConcurrentHashMap.newKeySet());
-            if (onlineAccounts.contains(onlineAccountData)
-                    && onlineAccounts.stream().anyMatch(existingAccount -> existingAccount.equals(onlineAccountData) && isSignatureValidForHeight(existingAccount, nextBlockHeight)))
+            Map<ByteArray, OnlineAccountData> onlineAccounts = this.currentOnlineAccounts.computeIfAbsent(onlineAccountData.getTimestamp(), k -> new ConcurrentHashMap<>());
+            OnlineAccountData existingAccount = onlineAccounts.get(ByteArray.wrap(onlineAccountData.getPublicKey()));
+            if (existingAccount != null && existingAccount.equals(onlineAccountData)
+                    && isSignatureValidForHeight(existingAccount, nextBlockHeight))
                 // We have already validated this online account
                 continue;
 
-            // Replace stale queued variants because OnlineAccountData equality deliberately ignores signatures.
-            this.onlineAccountsImportQueue.removeIf(existingAccount ->
-                    existingAccount.equals(onlineAccountData) && !isSignatureValidForHeight(existingAccount, nextBlockHeight));
-
-            boolean isNewEntry = onlineAccountsImportQueue.add(onlineAccountData);
+            // Replace stale queued variants in O(1) because OnlineAccountData equality deliberately ignores signatures.
+            OnlineAccountData existingQueued = this.onlineAccountsImportQueue.get(onlineAccountData);
+            boolean isNewEntry;
+            if (existingQueued == null) {
+                isNewEntry = (this.onlineAccountsImportQueue.putIfAbsent(onlineAccountData, onlineAccountData) == null);
+            } else if (!isSignatureValidForHeight(existingQueued, nextBlockHeight)) {
+                this.onlineAccountsImportQueue.put(onlineAccountData, onlineAccountData);
+                isNewEntry = true;
+            } else {
+                isNewEntry = false;
+            }
 
             if (isNewEntry)
                 importCount++;
