@@ -35,6 +35,55 @@ public class CrossChainDogecoinResource {
 	@Context
 	HttpServletRequest request;
 
+
+    @POST
+    @Path("/wallet/public/spend-context")
+    @javax.ws.rs.Produces(MediaType.APPLICATION_JSON)
+    @SecurityRequirement(name = "apiKey")
+    public org.qortal.api.model.crosschain.LocalWalletResponse publicSpendContext(org.qortal.api.model.crosschain.ForeignWalletRequest data) {
+        Security.checkApiCallAllowed(request);
+        try {
+            if (data == null) throw new IllegalArgumentException();
+            return new org.qortal.api.model.crosschain.LocalWalletResponse(LocalWalletSupport.spendContext(Dogecoin.getInstance(), data.xpub58, data.expectedChainId));
+        } catch (IllegalArgumentException e) {
+            throw ApiExceptionFactory.INSTANCE.createException(request, ApiError.INVALID_CRITERIA);
+        } catch (ForeignBlockchainException e) {
+            throw ApiExceptionFactory.INSTANCE.createException(request, ApiError.FOREIGN_BLOCKCHAIN_NETWORK_ISSUE);
+        }
+    }
+
+    @POST
+    @Path("/wallet/public/transaction-status")
+    @javax.ws.rs.Produces(MediaType.APPLICATION_JSON)
+    @SecurityRequirement(name = "apiKey")
+    public org.qortal.api.model.crosschain.LocalWalletResponse publicTransactionStatus(org.qortal.api.model.crosschain.ForeignWalletRequest data) {
+        Security.checkApiCallAllowed(request);
+        try {
+            if (data == null) throw new IllegalArgumentException();
+            return new org.qortal.api.model.crosschain.LocalWalletResponse(LocalWalletSupport.transactionStatus(Dogecoin.getInstance(), data.txId, data.expectedChainId));
+        } catch (IllegalArgumentException e) {
+            throw ApiExceptionFactory.INSTANCE.createException(request, ApiError.INVALID_CRITERIA);
+        } catch (ForeignBlockchainException e) {
+            throw ApiExceptionFactory.INSTANCE.createException(request, ApiError.FOREIGN_BLOCKCHAIN_NETWORK_ISSUE);
+        }
+    }
+
+    @POST
+    @Path("/send/broadcast")
+    @javax.ws.rs.Produces(MediaType.TEXT_PLAIN)
+    @SecurityRequirement(name = "apiKey")
+    public String broadcastSignedSpend(org.qortal.api.model.crosschain.ForeignWalletRequest data) {
+        Security.checkApiCallAllowed(request);
+        try {
+            if (data == null) throw new IllegalArgumentException();
+            return LocalWalletSupport.broadcast(Dogecoin.getInstance(), data.rawTransactionHex, data.expectedChainId);
+        } catch (IllegalArgumentException e) {
+            throw ApiExceptionFactory.INSTANCE.createException(request, ApiError.INVALID_CRITERIA);
+        } catch (ForeignBlockchainException e) {
+            throw ApiExceptionFactory.INSTANCE.createException(request, ApiError.FOREIGN_BLOCKCHAIN_NETWORK_ISSUE);
+        }
+    }
+
 	@GET
 	@Path("/status")
 	@Operation(
@@ -290,21 +339,21 @@ public class CrossChainDogecoinResource {
 		if (!dogecoin.isValidDeterministicKey(dogecoinSendRequest.xprv58))
 			throw ApiExceptionFactory.INSTANCE.createException(request, ApiError.INVALID_PRIVATE_KEY);
 
-		Transaction spendTransaction = dogecoin.buildSpend(dogecoinSendRequest.xprv58,
+		try {
+			Transaction spendTransaction = dogecoin.buildSpend(dogecoinSendRequest.xprv58,
 				dogecoinSendRequest.receivingAddress,
 				dogecoinSendRequest.dogecoinAmount,
 				dogecoinSendRequest.feePerByte);
 
-		if (spendTransaction == null)
-			throw ApiExceptionFactory.INSTANCE.createException(request, ApiError.FOREIGN_BLOCKCHAIN_BALANCE_ISSUE);
+			if (spendTransaction == null)
+				throw ApiExceptionFactory.INSTANCE.createException(request, ApiError.FOREIGN_BLOCKCHAIN_BALANCE_ISSUE);
 
-		try {
 			dogecoin.broadcastTransaction(spendTransaction);
+			return spendTransaction.getTxId().toString();
 		} catch (ForeignBlockchainException e) {
-			throw ApiExceptionFactory.INSTANCE.createException(request, ApiError.FOREIGN_BLOCKCHAIN_NETWORK_ISSUE);
+			throw ApiExceptionFactory.INSTANCE.createCustomException(request, ApiError.FOREIGN_BLOCKCHAIN_NETWORK_ISSUE, e.getMessage());
 		}
 
-		return spendTransaction.getTxId().toString();
 	}
 
 	@GET
@@ -570,7 +619,7 @@ public class CrossChainDogecoinResource {
 	@Path("/feerequired")
 	@Operation(
 			summary = "The total fee required for unlocking DOGE to the trade offer creator.",
-			description = "This is in sats for a transaction that is approximately 300 kB in size.",
+			description = "This is in sats for a transaction that is approximately 309 bytes in size.",
 			responses = {
 					@ApiResponse(
 							content = @Content(
@@ -584,14 +633,18 @@ public class CrossChainDogecoinResource {
 	public String getDogecoinFeeRequired() {
 		Dogecoin dogecoin = Dogecoin.getInstance();
 
-		return String.valueOf(dogecoin.getFeeRequired());
+		try {
+			return String.valueOf(org.qortal.crosschain.BitcoinyHtlcFees.fundingReserve(dogecoin, null));
+		} catch (ForeignBlockchainException e) {
+			throw ApiExceptionFactory.INSTANCE.createCustomException(request, ApiError.FOREIGN_BLOCKCHAIN_NETWORK_ISSUE, e.getMessage());
+		}
 	}
 
 	@POST
 	@Path("/updatefeerequired")
 	@Operation(
 			summary = "The total fee required for unlocking DOGE to the trade offer creator.",
-			description = "This is in sats for a transaction that is approximately 300 kB in size.",
+			description = "Configured absolute HTLC spending-fee floor in atomic coin units; the current required reserve can be higher.",
 			requestBody = @RequestBody(
 					required = true,
 					content = @Content(

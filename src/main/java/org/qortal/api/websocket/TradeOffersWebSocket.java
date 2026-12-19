@@ -12,6 +12,7 @@ import org.qortal.controller.tradebot.TradeBot;
 import org.qortal.crosschain.ACCT;
 import org.qortal.crosschain.AcctMode;
 import org.qortal.crosschain.SupportedBlockchain;
+import org.qortal.crosschain.TradeBacking;
 import org.qortal.data.at.ATStateData;
 import org.qortal.data.block.BlockData;
 import org.qortal.data.crosschain.CrossChainTradeData;
@@ -131,6 +132,7 @@ public class TradeOffersWebSocket extends ApiWebSocket implements Listener {
 								cachedInfo.currentSummaries.remove(offerAtAddress);
 								cachedInfo.historicSummaries.put(offerAtAddress, offerSummary);
 								break;
+							case UNAVAILABLE:
 							case TRADING:
 								cachedInfo.currentSummaries.remove(offerAtAddress);
 								cachedInfo.historicSummaries.remove(offerAtAddress);
@@ -260,12 +262,11 @@ public class TradeOffersWebSocket extends ApiWebSocket implements Listener {
 				if (initialAtStates == null)
 					throw new DataException("Couldn't fetch current trades from repository");
 
-				// Save initial AT modes
-				cachedInfo.previousAtModes.putAll(initialAtStates.stream().collect(Collectors.toMap(ATStateData::getATAddress, atState -> AcctMode.OFFERING)));
-
-				// Convert to offer summaries
-				cachedInfo.currentSummaries.putAll(produceSummaries(repository, acct, initialAtStates, null).stream()
-						.collect(Collectors.toMap(CrossChainOfferSummary::getQortalAtAddress, offerSummary -> offerSummary)));
+				for (CrossChainOfferSummary summary : produceSummaries(repository, acct, initialAtStates, null)) {
+					cachedInfo.previousAtModes.put(summary.getQortalAtAddress(), summary.getMode());
+					if (summary.getMode() == AcctMode.OFFERING)
+						cachedInfo.currentSummaries.put(summary.getQortalAtAddress(), summary);
+				}
 			}
 		}
 	}
@@ -296,7 +297,10 @@ public class TradeOffersWebSocket extends ApiWebSocket implements Listener {
 					throw new DataException("Couldn't fetch historic trades from repository");
 
 				for (ATStateData historicAtState : historicAtStates) {
-					CrossChainOfferSummary historicOfferSummary = produceSummary(repository, acct, historicAtState, null, null);
+					CrossChainTradeData trade = readForListing(repository, acct, historicAtState);
+					if (trade == null)
+						continue;
+					CrossChainOfferSummary historicOfferSummary = produceSummary(repository, historicAtState, trade, null);
 					if (!isHistoric.test(historicOfferSummary))
 						continue;
 
@@ -310,11 +314,25 @@ public class TradeOffersWebSocket extends ApiWebSocket implements Listener {
 		}
 	}
 
-	private static CrossChainOfferSummary produceSummary(Repository repository, ACCT acct, ATStateData atState, CrossChainTradeData crossChainTradeData, Long timestamp) throws DataException {
-		if (crossChainTradeData == null) {
-			crossChainTradeData = acct.populateTradeData(repository, atState);
+	// Classify before failed-trade filtering so stale offers still generate withdrawals.
+	static CrossChainTradeData readForListing(Repository repository, ACCT acct, ATStateData atState) throws DataException {
+		CrossChainTradeData crossChainTradeData = acct.populateTradeData(repository, atState);
+		if (crossChainTradeData == null)
+			return null;
+
+		if ((crossChainTradeData.mode == AcctMode.OFFERING || crossChainTradeData.mode == AcctMode.TRADING)
+				&& !TradeBacking.usable(repository.getATRepository().fromATAddress(atState.getATAddress()),
+						crossChainTradeData, crossChainTradeData.mode)) {
+			LOGGER.warn("Unavailable ACCT {} {} mode={} balance={} amount={}", crossChainTradeData.foreignBlockchain,
+					atState.getATAddress(), crossChainTradeData.mode, crossChainTradeData.qortBalance, crossChainTradeData.qortAmount);
+			// Withdraw a previously cached offer without claiming a completed settlement.
+			crossChainTradeData.mode = AcctMode.UNAVAILABLE;
 		}
 
+		return crossChainTradeData;
+	}
+
+	private static CrossChainOfferSummary produceSummary(Repository repository, ATStateData atState, CrossChainTradeData crossChainTradeData, Long timestamp) throws DataException {
 		long atStateTimestamp;
 		if (crossChainTradeData.mode == AcctMode.OFFERING)
 			// We want when trade was created, not when it was last updated
@@ -331,7 +349,7 @@ public class TradeOffersWebSocket extends ApiWebSocket implements Listener {
 		List<ATStateData> atStatesByTrade = new ArrayList<>();
 
 		for (ATStateData atState : atStates) {
-			CrossChainTradeData crossChainTradeData = acct.populateTradeData(repository, atState);
+			CrossChainTradeData crossChainTradeData = readForListing(repository, acct, atState);
 			if (crossChainTradeData == null)
 				continue;
 
@@ -349,7 +367,7 @@ public class TradeOffersWebSocket extends ApiWebSocket implements Listener {
 			if (!nonFailedTradeAddresses.contains(crossChainTradeData.qortalAtAddress))
 				continue;
 
-			offerSummaries.add(produceSummary(repository, acct, atStatesByTrade.get(i), crossChainTradeData, timestamp));
+			offerSummaries.add(produceSummary(repository, atStatesByTrade.get(i), crossChainTradeData, timestamp));
 		}
 
 		return offerSummaries;

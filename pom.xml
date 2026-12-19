@@ -14,7 +14,7 @@
 		<bouncycastle.version>1.78.1</bouncycastle.version>
 		<build.timestamp>${maven.build.timestamp}</build.timestamp>
 		<ciyam-at.version>1b731d1</ciyam-at.version> <!-- This is the hash for v1.4.3 -->
-		<commons-net.version>3.9.0</commons-net.version>
+		<commons-net.version>3.11.1</commons-net.version>
 		<commons-text.version>1.12.0</commons-text.version>
 		<commons-io.version>2.18.0</commons-io.version>
 		<commons-compress.version>1.27.1</commons-compress.version>
@@ -28,14 +28,15 @@
 		<homoglyph.version>1.2.1</homoglyph.version>
 		<hsqldb.version>2.7.4</hsqldb.version>
 		<icu4j.version>76.1</icu4j.version>
+		<jackson.version>2.18.2</jackson.version>
 		<java-diff-utils.version>4.15</java-diff-utils.version>
 		<javax.servlet-api.version>4.0.1</javax.servlet-api.version>
 		<jaxb-runtime.version>2.3.9</jaxb-runtime.version>
 		<jersey.version>2.47</jersey.version>
 		<jetty.version>10.0.26</jetty.version> <!-- Next logical jump -->
 		<json-simple.version>1.1.1</json-simple.version>
-		<json.version>20240303</json.version>
-		<jsoup.version>1.18.1</jsoup.version>
+		<json.version>20241224</json.version>
+		<jsoup.version>1.18.3</jsoup.version>
 		<junit-jupiter-engine.version>5.11.0-M2</junit-jupiter-engine.version>
 		<log4j.version>2.23.1</log4j.version>
 		<mail.version>1.5.0-b01</mail.version>
@@ -75,6 +76,10 @@
 			<resource>
 				<directory>${basedir}/src/main/resources</directory>
 				<filtering>true</filtering>
+				<excludes>
+					<!-- ARRR native libraries are delivered through QDN, not the Core JAR. -->
+					<exclude>META-INF/arrr-jni/**</exclude>
+				</excludes>
 			</resource>
 		</resources>
 		<extensions>
@@ -321,6 +326,12 @@
 				<groupId>org.apache.maven.plugins</groupId>
 				<artifactId>maven-jar-plugin</artifactId>
 				<version>${maven-jar-plugin.version}</version>
+				<configuration>
+					<excludes>
+						<!-- Also reject files left in target/classes by local publication staging. -->
+						<exclude>META-INF/arrr-jni/**</exclude>
+					</excludes>
+				</configuration>
 				<executions>
 					<execution>
 						<configuration>
@@ -384,6 +395,7 @@
 								<exclude>META-INF/*.SF</exclude>
 								<exclude>META-INF/*.DSA</exclude>
 								<exclude>META-INF/*.RSA</exclude>
+								<exclude>META-INF/arrr-jni/**</exclude>
 								<exclude>**/*.js.map</exclude>
 							</excludes>
 						</filter>
@@ -440,6 +452,74 @@
 			</plugin>
 		</plugins>
 	</build>
+	<!--
+		Regenerate the checked-in Pirate Chain protobuf and gRPC Java sources with:
+		mvn -Pproto-codegen -Dprotoc.skip=false -DskipJUnitTests=true process-sources
+
+		The standard build intentionally skips protobuf generation and compiles the
+		checked-in sources. This profile generates from proto.pirate and copies only
+		the Pirate package into src/main/java after generation succeeds.
+	-->
+	<profiles>
+		<profile>
+			<id>proto-codegen</id>
+			<build>
+				<plugins>
+					<plugin>
+						<groupId>org.xolstice.maven.plugins</groupId>
+						<artifactId>protobuf-maven-plugin</artifactId>
+						<executions>
+							<execution>
+								<id>generate-pirate-protos</id>
+								<phase>generate-sources</phase>
+								<configuration>
+									<protoSourceRoot>${project.basedir}/src/main/resources/proto.pirate</protoSourceRoot>
+									<clearOutputDirectory>false</clearOutputDirectory>
+								</configuration>
+								<goals>
+									<goal>compile</goal>
+									<goal>compile-custom</goal>
+								</goals>
+							</execution>
+						</executions>
+					</plugin>
+					<plugin>
+						<artifactId>maven-resources-plugin</artifactId>
+						<version>${maven-resources-plugin.version}</version>
+						<executions>
+							<execution>
+								<id>copy-generated-pirate-grpc-into-src</id>
+								<phase>process-sources</phase>
+								<goals>
+									<goal>copy-resources</goal>
+								</goals>
+								<configuration>
+									<overwrite>true</overwrite>
+									<outputDirectory>${project.basedir}/src/main/java</outputDirectory>
+									<resources>
+										<resource>
+											<directory>${project.build.directory}/generated-sources/protobuf/java</directory>
+											<includes>
+												<include>pirate/wallet/sdk/rpc/**/*.java</include>
+											</includes>
+											<filtering>false</filtering>
+										</resource>
+										<resource>
+											<directory>${project.build.directory}/generated-sources/protobuf/grpc-java</directory>
+											<includes>
+												<include>pirate/wallet/sdk/rpc/**/*.java</include>
+											</includes>
+											<filtering>false</filtering>
+										</resource>
+									</resources>
+								</configuration>
+							</execution>
+						</executions>
+					</plugin>
+				</plugins>
+			</build>
+		</profile>
+	</profiles>
 	<repositories>
 		<repository>
 			<id>project.local</id>
@@ -766,6 +846,12 @@
 			<version>${swagger-ui.version}</version>
 		</dependency>
 		<!-- Testing -->
+		<dependency>
+			<groupId>org.mockito</groupId>
+			<artifactId>mockito-core</artifactId>
+			<version>5.10.0</version>
+			<scope>test</scope>
+		</dependency>
 		<!-- disabled pending better Eclipse support
 		<dependency>
 			<groupId>org.junit.jupiter</groupId>
@@ -848,7 +934,7 @@
 		<dependency>
 			<groupId>com.fasterxml.jackson.core</groupId>
 			<artifactId>jackson-databind</artifactId>
-			<version>2.15.2</version> <!-- Use the latest stable version -->
+			<version>${jackson.version}</version>
 		</dependency>
 	</dependencies>
 </project>

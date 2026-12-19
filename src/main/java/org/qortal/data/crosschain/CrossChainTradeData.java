@@ -39,6 +39,10 @@ public class CrossChainTradeData {
 	@XmlJavaTypeAdapter(value = org.qortal.api.AmountTypeAdapter.class)
 	public long qortBalance;
 
+	// Populated on individual lookups. Keep the raw mode for incident investigation.
+	public Boolean atFinished;
+	public Boolean backingValid;
+
 	@Schema(description = "HASH160 of 32-byte secret-A")
 	public byte[] hashOfSecretA;
 

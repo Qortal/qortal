@@ -29,6 +29,7 @@ import org.eclipse.persistence.jaxb.UnmarshallerProperties;
 import org.qortal.block.BlockChain;
 import org.qortal.controller.arbitrary.ArbitraryDataStorageManager.StoragePolicy;
 import org.qortal.crosschain.Bitcoin.BitcoinNet;
+import org.qortal.crosschain.monero.MoneroNetwork;
 import org.qortal.crosschain.Digibyte.DigibyteNet;
 import org.qortal.crosschain.Dogecoin.DogecoinNet;
 import org.qortal.crosschain.Litecoin.*;
@@ -211,6 +212,8 @@ public class Settings {
 
 	// Peer-to-peer related
 	private boolean isTestNet = false;
+	/** Optional wallet network override. Keep raw text so invalid enum names cannot silently become null. */
+	private String moneroNetwork;
 	/** Single node testnet mode */
 	private boolean singleNodeTestnet = false;
 	/** Port number for inbound peer-to-peer connections. */
@@ -279,6 +282,35 @@ public class Settings {
 
 	/** Wallets path - used for storing encrypted wallet caches for coins that require them */
 	private String walletsPath = "wallets";
+
+	/**
+	 * Exact QDN transaction containing the Pirate Chain LiteWallet JNI bundle.
+	 * A transaction signature is deliberately used here, rather than a mutable
+	 * name/identifier resource, so a node always loads the reviewed binary that
+	 * its operator selected.
+	 */
+	private String pirateChainWalletQdnSignature = PirateChainWalletController.DEFAULT_QDN_WALLET_SIGNATURE;
+
+	/**
+	 * Enables the Pirate Unified Wallet JNI storage model for the selected QDN
+	 * bundle. The default bundle is the reviewed Unified Wallet publication;
+	 * operators selecting a legacy bundle must explicitly disable this setting.
+	 */
+	private boolean pirateChainWalletUnified = true;
+
+	/**
+	 * Enables redacted diagnostics from the selected Pirate Unified Wallet JNI
+	 * bundle. Disabled by default because it is intended for isolated testing.
+	 */
+	private boolean pirateChainWalletDebugLogging = false;
+
+	/**
+     * Explicit birthday for an uninitialized Pirate Unified Wallet. When omitted,
+     * use arrrDefaultBirthday, including on nodes without local wallet files.
+     * Missing files can mean an existing account was restored on another node.
+	 * This setting is not an in-place rescan command.
+	 */
+	private Integer arrrNewWalletBirthday = null;
 
 	private int arrrDefaultBirthday = 2000000;
 
@@ -376,7 +408,8 @@ public class Settings {
 	/** Storage policy to indicate which data should be hosted */
 	private String storagePolicy = "FOLLOWED_OR_VIEWED";
 
-	/** Whether to allow data outside of the storage policy to be relayed between other peers */
+	/** Whether to relay data outside of the storage policy between other peers.
+	 * File discovery and background metadata fetching remain enabled independently. */
 	private boolean relayModeEnabled = true;
 
 	/** Whether to remember which data was originally uploaded using this node.
@@ -821,6 +854,8 @@ public class Settings {
 
 	private void validate() {
 		// Validation goes here
+		getMoneroNetwork();
+
 		if (this.minBlockchainPeers < 1 && !singleNodeTestnet)
 			throwValidationError("minBlockchainPeers must be at least 1");
 
@@ -1025,6 +1060,18 @@ public class Settings {
 		return this.isTestNet;
 	}
 
+	public MoneroNetwork getMoneroNetwork() {
+		if (this.moneroNetwork == null)
+			return this.isTestNet ? MoneroNetwork.STAGENET : MoneroNetwork.MAINNET;
+
+		try {
+			return MoneroNetwork.valueOf(this.moneroNetwork.trim().toUpperCase(Locale.ROOT));
+		} catch (IllegalArgumentException e) {
+			String message = "moneroNetwork must be one of: " + EnumUtils.getNames(MoneroNetwork.class, ", ");
+			throw new RuntimeException(message, new UnmarshalException(message));
+		}
+	}
+
 	public boolean isSingleNodeTestnet() {
 		return this.singleNodeTestnet;
 	}
@@ -1201,6 +1248,22 @@ public class Settings {
 
 	public String getWalletsPath() {
 		return this.walletsPath;
+	}
+
+	public String getPirateChainWalletQdnSignature() {
+		return this.pirateChainWalletQdnSignature;
+	}
+
+	public boolean isPirateChainWalletUnified() {
+		return this.pirateChainWalletUnified;
+	}
+
+	public boolean isPirateChainWalletDebugLogging() {
+		return this.pirateChainWalletDebugLogging;
+	}
+
+	public Integer getArrrNewWalletBirthday() {
+		return this.arrrNewWalletBirthday;
 	}
 
 	public int getArrrDefaultBirthday() {
