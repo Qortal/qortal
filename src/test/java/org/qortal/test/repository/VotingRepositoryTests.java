@@ -141,6 +141,34 @@ public class VotingRepositoryTests extends Common {
 	}
 
 	@Test
+	public void testGetPollsByPrefixPagesWholePolls() throws DataException {
+		try (final Repository repository = RepositoryManager.getRepository()) {
+			for (int i = 1; i <= 5; i++) {
+				createTestPoll(repository, "app-library-APP-rating-PageTest" + i);
+			}
+
+			List<PollDataWithVotes> allResults = repository.getVotingRepository()
+					.getPollsByPrefix("app-library-APP-rating-PageTest", null, null);
+			assertEquals(5, allResults.size());
+
+			// Limit and offset count polls, and every returned poll has all of its options
+			List<PollDataWithVotes> page = repository.getVotingRepository()
+					.getPollsByPrefix("app-library-APP-rating-PageTest", 2, 1);
+			assertEquals(2, page.size());
+
+			for (int i = 0; i < page.size(); i++) {
+				PollDataWithVotes expected = allResults.get(i + 1);
+				assertEquals(expected.getPollData().getPollName(), page.get(i).getPollData().getPollName());
+				assertEquals(expected.getPollData().getPollOptions().size(), page.get(i).getPollData().getPollOptions().size());
+			}
+
+			// An offset without a limit skips polls too
+			assertEquals(3, repository.getVotingRepository()
+					.getPollsByPrefix("app-library-APP-rating-PageTest", null, 2).size());
+		}
+	}
+
+	@Test
 	public void testGetPollsByPrefixNoResults() throws DataException {
 		try (final Repository repository = RepositoryManager.getRepository()) {
 			// Search for non-existent prefix

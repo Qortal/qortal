@@ -76,7 +76,7 @@ public class Bootstrap {
         // Require that a block archive has been built
         if (!isTopOnly && !archiveEnabled) {
             throw new DataException("Unable to create bootstrap because the block archive isn't enabled. " +
-                    "Set {\"archivedEnabled\": true} in settings.json to fix.");
+                    "Set {\"archiveEnabled\": true} in settings.json to fix.");
         }
 
         // Make sure that the block archiver is up to date

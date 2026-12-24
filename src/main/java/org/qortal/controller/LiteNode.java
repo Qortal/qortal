@@ -1,11 +1,13 @@
 package org.qortal.controller;
 
+import com.google.common.base.Utf8;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.qortal.data.account.AccountBalanceData;
 import org.qortal.data.account.AccountData;
 import org.qortal.data.naming.NameData;
 import org.qortal.data.transaction.TransactionData;
+import org.qortal.naming.Name;
 import org.qortal.network.Network;
 import org.qortal.network.Peer;
 import org.qortal.network.message.*;
@@ -119,6 +121,11 @@ public class LiteNode {
      * @return a NameData object, or null if not retrieved
      */
     public NameData fetchNameData(String name) {
+        if (Utf8.encodedLength(name) > Name.MAX_NAME_SIZE) {
+            // Can't be registered, and peers would disconnect us for asking
+            return null;
+        }
+
         GetNameMessage getNameMessage = new GetNameMessage(name);
         NamesMessage namesMessage = (NamesMessage) this.sendMessage(getNameMessage, NAMES);
         if (namesMessage == null) {

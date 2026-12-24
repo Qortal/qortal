@@ -715,7 +715,8 @@ public class NetworkData {
             Peer connectedPeer = connectedSnapshot.get(peerAddress);
 
             boolean isConnected = (connectedPeer != null);
-            boolean isHandshaked = this.getImmutableHandshakedPeers().contains(peerAddress);
+            // Check this exact peer, as another peer with the same host could be handshaked
+            boolean isHandshaked = this.getImmutableHandshakedPeers().stream().anyMatch(peer -> peer == connectedPeer);
 
             if (isConnected && isHandshaked) {
                 // Already connected
