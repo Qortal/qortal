@@ -591,6 +591,9 @@ public class ArbitraryDataReader {
             throw new DataException("Can't decrypt+unzip non-existent file path");
         }
         
+        // Delete any files that were unzipped by a failed attempt, as we would mistake them for our own
+        this.createUncompressedDirectory();
+
         try {
             LOGGER.debug("Decrypting and unzipping {} in single pass using algorithm {}...", this.arbitraryDataResource, algorithm);
             SecretKey aesKey = new SecretKeySpec(secret, 0, secret.length, "AES");
