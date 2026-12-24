@@ -33,6 +33,7 @@ import org.qortal.arbitrary.exception.DataNotPublishedException;
 import org.qortal.arbitrary.exception.MissingDataException;
 import org.qortal.arbitrary.misc.Service;
 import org.qortal.controller.arbitrary.ArbitraryDataBuildManager;
+import org.qortal.controller.arbitrary.ArbitraryDataFileListManager;
 import org.qortal.controller.arbitrary.ArbitraryDataManager;
 import org.qortal.crypto.AES;
 import org.qortal.data.transaction.ArbitraryTransactionData;
@@ -518,6 +519,9 @@ public class ArbitraryDataReader {
                 } else {
                     LOGGER.warn("Failed to delete one or more chunks for invalid file: {}", arbitraryDataFile.getFilePath());
                 }
+
+                // The same chunks would be invalid again, so don't keep on searching for them
+                ArbitraryDataFileListManager.getInstance().onInvalidData(Base58.encode(transactionData.getSignature()));
 
                 throw new DataException("Unable to validate complete file hash");
             }
