@@ -118,15 +118,15 @@ public class HSQLDBVotingRepository implements VotingRepository {
 		sql.append("  po.option_index, po.option_name, ");
 		sql.append("  COUNT(pv.voter) AS vote_count, ");
 		sql.append("  COALESCE(SUM(CASE WHEN a.blocks_minted + a.blocks_minted_penalty < 0 THEN 0 ELSE a.blocks_minted + a.blocks_minted_penalty END), 0) AS vote_weight ");
-		sql.append("FROM Polls p ");
+		// Limit and offset apply to polls, not to the joined rows, of which there is one per poll option
+		sql.append("FROM (SELECT * FROM Polls WHERE poll_name LIKE ? ORDER BY poll_name");
+		HSQLDBRepository.limitOffsetSql(sql, limit, offset);
+		sql.append(") AS p ");
 		sql.append("LEFT JOIN PollOptions po ON p.poll_name = po.poll_name ");
 		sql.append("LEFT JOIN PollVotes pv ON p.poll_name = pv.poll_name AND po.option_index = pv.option_index ");
 		sql.append("LEFT JOIN Accounts a ON pv.voter = a.public_key ");
-		sql.append("WHERE p.poll_name LIKE ? ");
 		sql.append("GROUP BY p.poll_name, p.description, p.creator, p.owner, p.published_when, po.option_index, po.option_name ");
 		sql.append("ORDER BY p.poll_name, po.option_index");
-
-		HSQLDBRepository.limitOffsetSql(sql, limit, offset);
 
 		List<PollDataWithVotes> results = new ArrayList<>();
 		Map<String, PollDataWithVotes> pollMap = new LinkedHashMap<>();
