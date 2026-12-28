@@ -9,6 +9,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Random;
 import java.util.function.Function;
@@ -16,6 +17,7 @@ import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 public class ArbitraryDataChunkRequestOrderTests {
@@ -46,6 +48,28 @@ public class ArbitraryDataChunkRequestOrderTests {
         assertEquals(2, order.rank(at(chunks, 0)));
         assertEquals(5, order.rank(at(chunks, 3)));
         assertEquals(Integer.MAX_VALUE, order.rank(hash58("not a chunk")));
+    }
+
+    @Test
+    public void theFurtherIntoTheFileTheMorePatience() {
+        List<byte[]> chunks = chunks(60);
+        ArbitraryDataChunkRequestOrder order = ArbitraryDataChunkRequestOrder.fromMetadata(METADATA58, chunks);
+
+        for (String first : Arrays.asList(METADATA58, at(chunks, 59), at(chunks, 0), at(chunks, 2))) {
+            assertEquals(Long.valueOf(0L), order.patience(first));
+        }
+        assertEquals(Long.valueOf(3_000L), order.patience(at(chunks, 3)));
+        assertEquals(Long.valueOf(3_000L), order.patience(at(chunks, 10)));
+        assertEquals(Long.valueOf(6_000L), order.patience(at(chunks, 11)));
+        assertEquals(Long.valueOf(6_000L), order.patience(at(chunks, 42)));
+        assertNull(order.patience(at(chunks, 43)));
+        assertNull(order.patience(hash58("not a chunk")));
+
+        List<String> soon = hashes58(chunks.subList(0, 11));
+        soon = new ArrayList<>(soon);
+        soon.add(METADATA58);
+        soon.add(at(chunks, 59));
+        assertEquals(new HashSet<>(soon), new HashSet<>(order.getSoon()));
     }
 
     @Test

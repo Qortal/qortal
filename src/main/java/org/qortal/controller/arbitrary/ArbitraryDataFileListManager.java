@@ -75,11 +75,20 @@ public class ArbitraryDataFileListManager {
     /**
      * Map to keep track of in progress arbitrary data signature requests
      * Key: string - the signature encoded in base58
-     * Value: Triple<networkBroadcastCount, directPeerRequestCount, lastAttemptTimestamp>
+     * Value: Triple<networkBroadcastCount, directPeerRequestCount, lastBroadcastTimestamp>
      * Uses ConcurrentHashMap for thread-safe atomic operations like compute()
      */
     private final ConcurrentHashMap<String, Triple<Integer, Integer, Long>> arbitraryDataSignatureRequests = new ConcurrentHashMap<>();
 
+    /** When we last asked a single peer for a signature (in base58). Kept apart, or it would hold back the next broadcast. */
+    private final Map<String, Long> lastDirectRequests = new ConcurrentHashMap<>();
+
+    /** When we last searched early for a signature (in base58). Kept apart, or the reader's own next search could be refused, and it would give up. */
+    private final Map<String, Long> lastEarlySearches = new ConcurrentHashMap<>();
+
+
+    /** After so many searches for a signature the reader has to wait longer than 15 seconds between them. */
+    private static final int MAX_FREQUENT_SEARCHES = 12;
 
     /** Maximum number of seconds that a file list relay request is able to exist on the network */
     public static long RELAY_REQUEST_MAX_DURATION = 20000L;
@@ -124,11 +133,11 @@ public class ArbitraryDataFileListManager {
         final long signatureRequestMaxAge = 24 * 60 * 60 * 1000L; // 24 hours
         final long signatureRequestMinimumTimestamp = now - signatureRequestMaxAge;
         int removedCount = arbitraryDataSignatureRequests.size();
-        arbitraryDataSignatureRequests.entrySet().removeIf(entry -> {
-            Long timestamp = entry.getValue().getC();
-            return timestamp != null && timestamp < signatureRequestMinimumTimestamp;
-        });
+        arbitraryDataSignatureRequests.keySet().removeIf(signature58 ->
+                lastRequestForSignature(signature58) < signatureRequestMinimumTimestamp);
         removedCount -= arbitraryDataSignatureRequests.size();
+        lastDirectRequests.values().removeIf(timestamp -> timestamp < signatureRequestMinimumTimestamp);
+        lastEarlySearches.values().removeIf(timestamp -> timestamp < signatureRequestMinimumTimestamp);
         
         if (removedCount > 0) {
             LOGGER.debug("Cleaned up {} expired signature request tracking entries (older than 24 hours)", removedCount);
@@ -213,19 +222,13 @@ public class ArbitraryDataFileListManager {
         // Extract the components
         //Integer networkBroadcastCount = request.getA();
         Integer directPeerRequestCount = request.getB();
-        Long lastAttemptTimestamp = request.getC();
-
-        if (lastAttemptTimestamp == null) {
-            // Not attempted yet
-            return true;
-        }
 
         if (directPeerRequestCount == 0) {
             // We haven't tried asking peers directly yet, so we should
             return true;
         }
 
-        long timeSinceLastAttempt = NTP.getTime() - lastAttemptTimestamp;
+        long timeSinceLastAttempt = NTP.getTime() - lastRequestForSignature(signature58);
         if (timeSinceLastAttempt > 10 * 1000L) {
             // We haven't tried for at least 10 seconds
             if (directPeerRequestCount < 5) {
@@ -257,32 +260,29 @@ public class ArbitraryDataFileListManager {
     }
 
     public long lastRequestForSignature(byte[] signature) {
-        String signature58 = Base58.encode(signature);
+        return lastRequestForSignature(Base58.encode(signature));
+    }
+
+    /** The last request of either kind, 0 if there was none. */
+    private long lastRequestForSignature(String signature58) {
         Triple<Integer, Integer, Long> request = arbitraryDataSignatureRequests.get(signature58);
-
-        if (request == null) {
-            // Not attempted yet
-            return 0;
-        }
-
-        // Extract the components
-        Long lastAttemptTimestamp = request.getC();
-        if (lastAttemptTimestamp != null) {
-            return  lastAttemptTimestamp;
-        }
-        return 0;
+        long lastBroadcast = request != null && request.getC() != null ? request.getC() : 0;
+        return Math.max(lastBroadcast, lastDirectRequests.getOrDefault(signature58, 0L));
     }
 
     public void addToSignatureRequests(String signature58, boolean incrementNetworkRequests, boolean incrementPeerRequests) {
         Long now = NTP.getTime();
-        
+        if (incrementPeerRequests) {
+            lastDirectRequests.put(signature58, now);
+        }
+
         // Use compute() for atomic check-and-update operation
         arbitraryDataSignatureRequests.compute(signature58, (key, existing) -> {
             if (existing == null) {
                 // No entry yet - create new entry
                 int networkCount = incrementNetworkRequests ? 1 : 0;
                 int peerCount = incrementPeerRequests ? 1 : 0;
-                return new Triple<>(networkCount, peerCount, now);
+                return new Triple<>(networkCount, peerCount, incrementNetworkRequests ? now : null);
             } else {
                 // There is an existing entry - update it atomically
                 int networkCount = existing.getA();
@@ -296,13 +296,15 @@ public class ArbitraryDataFileListManager {
                 }
                 
                 // Create new Triple with updated values (Triple is immutable, so we create a new one)
-                return new Triple<>(networkCount, peerCount, now);
+                return new Triple<>(networkCount, peerCount, incrementNetworkRequests ? now : existing.getC());
             }
         });
     }
 
     public void removeFromSignatureRequests(String signature58) {
         arbitraryDataSignatureRequests.remove(signature58);
+        lastDirectRequests.remove(signature58);
+        lastEarlySearches.remove(signature58);
     }
 
 
@@ -313,9 +315,55 @@ public class ArbitraryDataFileListManager {
         String signature58 = Base58.encode(signature);
 
         // Require an NTP sync
+        if (NTP.getTime() == null) {
+            return false;
+        }
+
+        Integer id = this.broadcastFileListRequest(arbitraryTransactionData);
+        if (id == null) {
+            // Check if we should make direct connections to peers
+            if (this.shouldMakeDirectFileRequestsForSignature(signature58)) {
+                return ArbitraryDataFileManager.getInstance().fetchDataFilesFromPeersForSignature(signature);
+            }
+
+            LOGGER.trace("Skipping file list request for signature {} due to rate limit", signature58);
+            return false;
+        }
+
+        // Poll to see if data has arrived
+        final long singleWait = 100;
+        long totalWait = 0;
+        while (totalWait < ArbitraryDataManager.ARBITRARY_REQUEST_TIMEOUT) {
+            try {
+                Thread.sleep(singleWait);
+            } catch (InterruptedException e) {
+                break;
+            }
+
+            Triple<String, Peer, Long> requestEntry = arbitraryDataFileListRequests.get(id);
+            if (requestEntry == null)
+                return false;
+
+            if (requestEntry.getA() == null)
+                break;
+
+            totalWait += singleWait;
+        }
+        return true;
+    }
+
+    /**
+     * Asks all connected peers who has the files we are missing, unless we did so too lately or too often.
+     * Doesn't wait for the replies.
+     *
+     * @return the id of the request, or null if it wasn't sent
+     */
+    private Integer broadcastFileListRequest(ArbitraryTransactionData arbitraryTransactionData) {
+        String signature58 = Base58.encode(arbitraryTransactionData.getSignature());
+
         Long now = NTP.getTime();
         if (now == null) {
-            return false;
+            return null;
         }
 
         // ATOMIC check-and-update using compute() to prevent race conditions
@@ -383,14 +431,44 @@ public class ArbitraryDataFileListManager {
         boolean requestAllowed = updatedRequest.getC().equals(now);
         
         if (!requestAllowed) {
-            // Check if we should make direct connections to peers
-            if (this.shouldMakeDirectFileRequestsForSignature(signature58)) {
-                return ArbitraryDataFileManager.getInstance().fetchDataFilesFromPeersForSignature(signature);
-            }
-            
-            LOGGER.trace("Skipping file list request for signature {} due to rate limit", signature58);
+            return null;
+        }
+        return this.sendFileListRequest(arbitraryTransactionData, now);
+    }
+
+    /**
+     * Searches for a download that is stuck, unless anybody searched for it within this time, or the
+     * reader did so too often. It isn't counted as one of the reader's searches, which are limited, and
+     * doesn't delay the next one.
+     *
+     * @return whether a search was sent
+     */
+    public boolean searchEarly(ArbitraryTransactionData arbitraryTransactionData, long pause) {
+        String signature58 = Base58.encode(arbitraryTransactionData.getSignature());
+        Long now = NTP.getTime();
+        if (now == null) {
             return false;
         }
+
+        Triple<Integer, Integer, Long> request = arbitraryDataSignatureRequests.get(signature58);
+        long lastSearch = Math.max(lastEarlySearches.getOrDefault(signature58, 0L),
+                request != null && request.getC() != null ? request.getC() : 0L);
+        boolean isTooOften = request != null && request.getA() >= MAX_FREQUENT_SEARCHES
+                && !this.shouldMakeFileListRequestForSignature(signature58);
+        if (now - lastSearch <= pause || isTooOften) {
+            return false;
+        }
+
+        lastEarlySearches.put(signature58, now);
+        this.sendFileListRequest(arbitraryTransactionData, now);
+        return true;
+    }
+
+    /** Asks all connected peers who has the files we are missing. */
+    private int sendFileListRequest(ArbitraryTransactionData arbitraryTransactionData, long now) {
+        byte[] signature = arbitraryTransactionData.getSignature();
+        String signature58 = Base58.encode(signature);
+        ArbitraryDataFileManager.getInstance().clearSignatureCompleted(signature58);
 
         PeerList handshakedPeers = NetworkData.getInstance().getImmutableHandshakedPeers();
         List<byte[]> missingHashes = null;
@@ -428,27 +506,7 @@ public class ArbitraryDataFileListManager {
 
         // Broadcast request
         NetworkData.getInstance().broadcast(peer -> getArbitraryDataFileListMessage);
-
-        // Poll to see if data has arrived
-        final long singleWait = 100;
-        long totalWait = 0;
-        while (totalWait < ArbitraryDataManager.ARBITRARY_REQUEST_TIMEOUT) {
-            try {
-                Thread.sleep(singleWait);
-            } catch (InterruptedException e) {
-                break;
-            }
-
-            requestEntry = arbitraryDataFileListRequests.get(id);
-            if (requestEntry == null)
-                return false;
-
-            if (requestEntry.getA() == null)
-                break;
-
-            totalWait += singleWait;
-        }
-        return true;
+        return id;
     }
 
     public boolean fetchArbitraryDataFileList(Peer peer, byte[] signature) {

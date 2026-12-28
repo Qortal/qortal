@@ -8,6 +8,7 @@ import org.qortal.arbitrary.ArbitraryDataFileChunk;
 import org.qortal.arbitrary.ArbitraryDataReader;
 import org.qortal.arbitrary.ArbitraryDataResource;
 import org.qortal.arbitrary.misc.Service;
+import org.qortal.controller.arbitrary.ArbitraryDataFileRequestThread;
 import org.qortal.data.arbitrary.ArbitraryResourceStatus;
 import org.qortal.data.transaction.ArbitraryTransactionData;
 import org.qortal.data.transaction.TransactionData;
@@ -322,6 +323,8 @@ public class ArbitraryTransactionUtils {
     }
 
     public static void deleteCompleteFileAndChunks(ArbitraryTransactionData arbitraryTransactionData) throws DataException {
+        ArbitraryDataFileRequestThread.getInstance().cancelDownload(Base58.encode(arbitraryTransactionData.getSignature()));
+
         ArbitraryDataFile arbitraryDataFile = ArbitraryDataFile.fromTransactionData(arbitraryTransactionData);
         arbitraryDataFile.deleteAll(true);
     }
