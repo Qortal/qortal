@@ -2445,7 +2445,7 @@ public String finalizeUpload(
 			return false;
 		}
 		try {
-			ArbitraryDataStream stream = ArbitraryDataStreamManager.getInstance().getOrStart(service, name, identifier);
+			ArbitraryDataStream stream = ArbitraryDataStreamManager.getInstance().getOrStart(service, name, identifier, MediaStreamResponse.isFromStart(request));
 			return stream != null && MediaStreamResponse.send(request, response, context, stream);
 		} catch (DataException | RuntimeException e) {
 			LOGGER.debug("Unable to stream {} {} {}: {}", service, name, identifier, e.toString());

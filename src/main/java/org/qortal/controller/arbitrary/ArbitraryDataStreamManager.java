@@ -118,6 +118,7 @@ public class ArbitraryDataStreamManager {
 
     /** See StartedDownloads. */
     void continueDownloads() {
+        this.forgetOtherFiles();
         Long now = NTP.getTime();
         if (now != null) {
             this.startedDownloads.continueAll(now, signature58 -> {
@@ -125,6 +126,22 @@ public class ArbitraryDataStreamManager {
                 return stream != null && System.currentTimeMillis() - stream.getLastUsed() < OPEN_TIME;
             }, this.isAnyAwaited());
         }
+    }
+
+    /** Those that turned out to be no video or audio, or never told, are fetched like any other file. */
+    private void forgetOtherFiles() {
+        List<String> others;
+        synchronized (this) {
+            others = this.streams.values().stream()
+                    .filter(stream -> stream.getState() == State.ENDED && isOther(stream))
+                    .map(ArbitraryDataStream::getSignature58)
+                    .collect(Collectors.toList());
+        }
+        others.forEach(this.startedDownloads::remove);
+    }
+
+    private static boolean isOther(ArbitraryDataStream stream) {
+        return isStreamedIfPlayed(stream.getTransactionData().getService()) && !stream.isMedia();
     }
 
     /** Ends all streams, so that no decoded data stays on the disk. */
@@ -160,7 +177,14 @@ public class ArbitraryDataStreamManager {
      * stream may have ended (which means the same), or be cancelled (then the resource isn't available)
      */
     public ArbitraryDataStream getOrStart(Service service, String name, String identifier) throws DataException {
-        if (!Settings.getInstance().isQdnStreamingEnabled() || !ArbitraryDataFileRequestThread.isFileOrderWanted(service)) {
+        return this.getOrStart(service, name, identifier, false);
+    }
+
+    /** @param isPlayer whether a player starts it: then a FILE is streamed too, if it is video or audio */
+    public ArbitraryDataStream getOrStart(Service service, String name, String identifier, boolean isPlayer) throws DataException {
+        boolean isStreamed = ArbitraryDataFileRequestThread.isFileOrderWanted(service)
+                || (isStreamedIfPlayed(service) && (isPlayer || this.isStarted(service, name, identifier)));
+        if (!Settings.getInstance().isQdnStreamingEnabled() || !isStreamed) {
             return null;
         }
         ArbitraryDataStream stream = this.getStream(service, name, identifier, true);
@@ -176,6 +200,23 @@ public class ArbitraryDataStreamManager {
             }
         }
         return stream;
+    }
+
+    /** Whether resources of this service are streamed once a player asks for them. Most of them are no video or audio. */
+    static boolean isStreamedIfPlayed(Service service) {
+        return service == Service.FILE;
+    }
+
+    private boolean isStarted(Service service, String name, String identifier) {
+        List<Object> key = createKey(service, name, identifier);
+        return this.startedDownloads.containsAny(transactionData -> key.equals(
+                createKey(transactionData.getService(), transactionData.getName(), transactionData.getIdentifier())));
+    }
+
+    /** Whether somebody plays it, or has started to. */
+    boolean isPlayed(String signature58) {
+        ArbitraryDataStream stream = this.find(signature58);
+        return stream != null ? stream.isActive() : this.startedDownloads.contains(signature58);
     }
 
     /** Like getOrStart(), but doesn't start one. */
@@ -293,8 +334,16 @@ public class ArbitraryDataStreamManager {
         }
         if (idle != null) {
             idle.end(State.ENDED);
+            this.forgetIfOther(idle);
         }
         return stream;
+    }
+
+    /** Before its stream is gone, which knows that. */
+    private void forgetIfOther(ArbitraryDataStream stream) {
+        if (isOther(stream)) {
+            this.startedDownloads.remove(stream.getSignature58());
+        }
     }
 
     /** The data isn't wanted any more. */
@@ -372,6 +421,7 @@ public class ArbitraryDataStreamManager {
         for (ArbitraryDataStream stream : all) {
             stream.buildIfComplete();
             if (stream.expire(now - (stream.getState() == State.CANCELLED ? CANCELLED_EXPIRY : EXPIRY))) {
+                this.forgetIfOther(stream);
                 synchronized (this) {
                     this.streams.values().remove(stream);
                 }

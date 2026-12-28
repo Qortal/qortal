@@ -41,6 +41,7 @@ import java.util.stream.Collectors;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.Mockito.mock;
@@ -597,6 +598,101 @@ public class StartedDownloadsTests extends StreamingCommon {
     }
 
     /** Somebody plays it, and the first chunk has arrived. */
+    @Test
+    public void testPlayedFileIsFetchedLikeAVideo() throws Exception {
+        PublishedVideo song = publishSong();
+        assertNull("Most files aren't played", manager.getOrStart(Service.FILE, "alice", "song"));
+        assertFalse(manager.isPlayed(song.signature58));
+
+        ArbitraryDataStream stream = manager.getOrStart(Service.FILE, "alice", "song", true);
+        assertTrue(manager.isPlayed(song.signature58));
+        assertTrue(stream.awaitOpen(1000, 1000, waitingRequests));
+        int count = countSearchesAt(0);
+        assertEquals(count + 1, countSearchesAt(31 * SECOND));
+        assertEquals(1, getDownloads().size());
+
+        forgetStream("song");
+        assertTrue("Its download goes on without the player", manager.isPlayed(song.signature58));
+    }
+
+    @Test
+    public void testOtherFileIsNotFetchedLikeAVideo() throws Exception {
+        byte[] content = PublishedVideo.createMp4(3_000_000, 1000, true);
+        System.arraycopy("PK\3\4book".getBytes(), 0, content, 0, 8);
+        PublishedVideo book = PublishedVideo.publish("alice", "alice", Service.FILE, "book", content, ArbitraryDataFile.CHUNK_SIZE);
+        book.putBackMetadata();
+        book.putBack(0);
+        book.putBack(book.getChunkCount() - 1);
+        ArbitraryDataStream stream = manager.getOrStart(Service.FILE, "alice", "book", true);
+        assertTrue("Nobody knows yet", manager.isPlayed(book.signature58));
+        assertFalse(stream.awaitOpen(1000, 1000, waitingRequests));
+        assertEquals(ArbitraryDataStream.State.ENDED, stream.getState());
+        assertFalse(manager.isPlayed(book.signature58));
+
+        // (The search that every file gets when it is asked for)
+        int count = countSearchesAt(0);
+        assertTrue("Sent " + count, count <= 1);
+        assertTrue(getDownloads().isEmpty());
+        assertEquals(count, countSearchesAt(HOUR));
+        assertFalse(manager.isPlayed(book.signature58));
+        assertEquals(stream, manager.getOrStart(Service.FILE, "alice", "book", true));
+        assertTrue("It has ended", getDownloads().isEmpty());
+    }
+
+    /** Its first request starts it again, and then it isn't held back as something that nobody has open. */
+    @Test
+    public void testPlayedFileThatIsAskedForAgain() throws Exception {
+        PublishedVideo song = publishSong();
+        manager.getOrStart(Service.FILE, "alice", "song", true).awaitOpen(1000, 1000, waitingRequests);
+        forgetStream("song");
+        assertTrue(manager.getMaxRequestsPerPeer(song.signature58) < 10);
+        assertNotNull(manager.getOrStart(Service.FILE, "Alice", "song"));
+        assertEquals(Integer.MAX_VALUE, manager.getMaxRequestsPerPeer(song.signature58));
+        assertNull("Another one", manager.getOrStart(Service.FILE, "alice", "default"));
+    }
+
+    /** Its stream is ended, and only then removed: another thread may look in between. */
+    @Test
+    public void testPlayedFileWhoseStreamEndsRightNow() throws Exception {
+        PublishedVideo song = publishSong();
+        ArbitraryDataStream stream = manager.getOrStart(Service.FILE, "alice", "song", true);
+        assertTrue(stream.awaitOpen(1000, 1000, waitingRequests));
+        FieldUtils.writeField(stream, "lastUsed", 0L, true);
+        assertTrue(stream.expire(System.currentTimeMillis()));
+        manager.continueDownloads();
+        manager.cleanup(System.currentTimeMillis() + HOUR);
+        assertTrue(manager.isPlayed(song.signature58));
+    }
+
+    /** Nobody had it, so it isn't known what it is: when it is downloaded later, that goes on as for any other file. */
+    @Test
+    public void testFileThatNeverArrived() throws Exception {
+        PublishedVideo song = PublishedVideo.publish("alice", "alice", Service.FILE, "song", PublishedVideo.createMp4(3_000_000, 1000, true),
+                ArbitraryDataFile.CHUNK_SIZE);
+        ArbitraryDataStream stream = manager.getOrStart(Service.FILE, "alice", "song", true);
+        assertFalse(stream.awaitOpen(100, 100, waitingRequests));
+        assertTrue(manager.isPlayed(song.signature58));
+        forgetStream("song");
+        assertFalse(manager.isPlayed(song.signature58));
+        assertEquals(Integer.MAX_VALUE, manager.getMaxRequestsPerPeer(song.signature58));
+        assertNull(manager.getOrStart(Service.FILE, "alice", "song"));
+    }
+
+    private static PublishedVideo publishSong() throws Exception {
+        PublishedVideo song = PublishedVideo.publish("alice", "alice", Service.FILE, "song", PublishedVideo.createMp4(3_000_000, 1000, true),
+                ArbitraryDataFile.CHUNK_SIZE);
+        song.putBackMetadata();
+        song.putBack(0);
+        song.putBack(song.getChunkCount() - 1);
+        return song;
+    }
+
+    private void forgetStream(String identifier) throws Exception {
+        FieldUtils.writeField(manager.getRunning(Service.FILE, "alice", identifier), "lastUsed", 0L, true);
+        manager.cleanup(System.currentTimeMillis());
+        assertNull(manager.getRunning(Service.FILE, "alice", identifier));
+    }
+
     private PublishedVideo start(int size) throws Exception {
         PublishedVideo video = PublishedVideo.publish("alice", "alice", "clip", PublishedVideo.createMp4(size, 1000, true));
         video.putBackMetadata();

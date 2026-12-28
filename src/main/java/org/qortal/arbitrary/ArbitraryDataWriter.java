@@ -330,7 +330,7 @@ public class ArbitraryDataWriter {
      * part of it can be played without what comes before it.
      */
     private boolean isCompressedMedia() throws IOException {
-        if ((this.service != Service.VIDEO && this.service != Service.AUDIO)
+        if ((this.service != Service.VIDEO && this.service != Service.AUDIO && this.service != Service.FILE)
                 || !Files.isRegularFile(this.filePath) || Files.size(this.filePath) > MAX_STORED_SIZE) {
             return false;
         }

@@ -1086,11 +1086,18 @@ public class ArbitraryDataFileRequestThread {
 
     /**
      * Whether this service's chunks are requested in file order (see applyRequestOrder), and its first ones from
-     * more than one peer: only for what is played from the start. Also what ArbitraryDataStreamManager streams.
-     * This is the one place to change it.
+     * more than one peer: only for what is played from the start. Also what ArbitraryDataStreamManager streams
+     * without a player (with one, see its isStreamedIfPlayed). This is the one place to change it.
      */
     static boolean isFileOrderWanted(Service service) {
         return service == Service.VIDEO || service == Service.AUDIO;
+    }
+
+    /** The same for one resource: any other file that somebody plays (e.g. a song of an album in Q-Share) counts too. */
+    private static boolean isFileOrderWanted(SignatureBatch batch, ArbitraryTransactionData transactionData) {
+        return isFileOrderWanted(transactionData.getService())
+                || ArbitraryDataStreamManager.isStreamedIfPlayed(transactionData.getService())
+                && ArbitraryDataStreamManager.getInstance().isPlayed(batch.signature58);
     }
 
     /**
@@ -1113,7 +1120,7 @@ public class ArbitraryDataFileRequestThread {
             return;
         }
         String metadataHash58 = Base58.encode(metadataHash);
-        boolean isFileOrderWanted = isFileOrderWanted(transactionData.getService());
+        boolean isFileOrderWanted = isFileOrderWanted(batch, transactionData);
 
         ArbitraryDataChunkRequestOrder order = batch.requestOrder;
         if (order == null) {
@@ -1191,13 +1198,13 @@ public class ArbitraryDataFileRequestThread {
     /** See ArbitraryDataStreamManager.getMaxRequestsPerPeer. Pages and pictures are small, and somebody waits for them too. */
     private static int getMaxRequestsPerPeer(SignatureBatch batch) {
         ArbitraryTransactionData transactionData = batch.transactionData;
-        return transactionData != null && isFileOrderWanted(transactionData.getService())
+        return transactionData != null && isFileOrderWanted(batch, transactionData)
                 ? ArbitraryDataStreamManager.getInstance().getMaxRequestsPerPeer(batch.signature58) : Integer.MAX_VALUE;
     }
 
     /** See ArbitraryDataChunkRequestOrder.patience. */
     private static Long patience(SignatureBatch batch, ArbitraryTransactionData transactionData, String hash58) {
-        if (!isFileOrderWanted(transactionData.getService())) {
+        if (!isFileOrderWanted(batch, transactionData)) {
             return null;
         }
         ArbitraryDataChunkRequestOrder order = batch.requestOrder;
@@ -1301,7 +1308,7 @@ public class ArbitraryDataFileRequestThread {
         List<PendingChunk> nextChunks = new ArrayList<>(overdueChunks);
         nextChunks.addAll(unrequestedChunks);
         ArbitraryDataChunkRequestOrder order = batch.requestOrder;
-        if (order != null && isFileOrderWanted(transactionData.getService())) {
+        if (order != null && isFileOrderWanted(batch, transactionData)) {
             order.sort(nextChunks, chunk -> chunk.responseInfo.getHash58());
         }
         sendRequests(batch, adfm, transactionData,
@@ -1334,7 +1341,7 @@ public class ArbitraryDataFileRequestThread {
      */
     private boolean searchAgainIfStuck(SignatureBatch batch, ArbitraryDataFileManager adfm, PeerList connectedPeers, long now) {
         ArbitraryTransactionData transactionData = batch.transactionData;
-        if (transactionData == null || !isFileOrderWanted(transactionData.getService()) || transactionData.getMetadataHash() == null
+        if (transactionData == null || !isFileOrderWanted(batch, transactionData) || transactionData.getMetadataHash() == null
                 || batch.earlySearches >= MAX_EARLY_SEARCHES || adfm.isSignatureRecentlyCompleted(batch.signature58)
                 || isOnDisk(Base58.encode(transactionData.getData()), transactionData.getSignature())) {
             return false;

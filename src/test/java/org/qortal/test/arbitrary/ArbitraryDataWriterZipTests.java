@@ -81,6 +81,7 @@ public class ArbitraryDataWriterZipTests extends Common {
         assertStored(Service.VIDEO, "a & b (1).webm", WEBM);
         assertStored(Service.AUDIO, "song.mp3", MP3);
         assertStored(Service.AUDIO, "song.m4a", MP4);
+        assertStored(Service.FILE, "song.mp3", MP3);
         // The first bytes count, not the name
         assertStored(Service.VIDEO, "video", MP4);
     }
@@ -114,7 +115,7 @@ public class ArbitraryDataWriterZipTests extends Common {
 
         // Media of other services
         assertDeflated(Service.DOCUMENT, "video.mp4", MP4);
-        assertDeflated(Service.FILE, "video.mp4", MP4);
+        assertDeflated(Service.FILE, "text.mp3", TEXT);
     }
 
     private void assertDeflated(Service service, String filename, byte[] firstBytes) throws Exception {

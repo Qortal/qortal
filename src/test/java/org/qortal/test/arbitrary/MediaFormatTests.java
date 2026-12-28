@@ -36,16 +36,19 @@ public class MediaFormatTests {
         assertTrue("WebM", MediaFormat.isMedia(bytes(0x1A45DFA3_01000000L)));
         assertTrue("MP3", MediaFormat.isMedia(bytes(0xFFFB9064_00000000L)));
         assertTrue("AAC", MediaFormat.isMedia(bytes(0xFFF15080_00000000L)));
-        for (String start : new String[] {"ID3.....", "OggS....", "fLaC....", "RIFF....WAVE", "FLV....."}) {
+        for (String start : new String[] {"ID3\3....", "OggS\0...", "fLaC....", "RIFF....WAVE", "FLV\1...."}) {
             assertTrue(start, MediaFormat.isMedia(bytes(start)));
         }
+        assertTrue("With a 64-bit length", MediaFormat.isMedia(bytes(0x00000001_66726565L)));
+        assertTrue("3 GB", MediaFormat.isMedia(bytes(0xB2D05E00_6D646174L)));
     }
 
     @Test
     public void testOtherData() {
         assertFalse("PNG", MediaFormat.isMedia(bytes(0x89504E47_0D0A1A0AL)));
         assertFalse("JPEG", MediaFormat.isMedia(bytes(0xFFD8FFE0_00104A46L)));
-        for (String start : new String[] {"", "OggS", "qortalEncryptedData", "<!DOCTYPE html>", "{\"title\":\"ftyp\"}"}) {
+        for (String start : new String[] {"", "OggS", "qortalEncryptedData", "<!DOCTYPE html>", "{\"title\":\"ftyp\"}",
+                "The free encyclopedia", "The wide world", "100 free fonts", "ID3 tags explained", "FLV is an old format", "OggS pages"}) {
             assertFalse(start, MediaFormat.isMedia(bytes(start)));
         }
     }
@@ -53,7 +56,7 @@ public class MediaFormatTests {
     @Test
     public void testCompressedMedia() {
         for (byte[] start : new byte[][] {box("ftyp", 32), bytes(0x1A45DFA3_01000000L), bytes(0xFFFB9064_00000000L), bytes(0xFFF15080_00000000L),
-                bytes("ID3....."), bytes("OggS...."), bytes("fLaC...."), bytes("FLV.....")}) {
+                bytes("ID3\4...."), bytes("OggS\0..."), bytes("fLaC...."), bytes("FLV\1....")}) {
             assertTrue(new String(start, StandardCharsets.ISO_8859_1), MediaFormat.isCompressedMedia(start));
         }
         assertFalse("WAV", MediaFormat.isCompressedMedia(bytes("RIFF....WAVE")));

@@ -148,6 +148,10 @@ class StartedDownloads {
         return this.downloads.containsKey(signature58);
     }
 
+    boolean containsAny(Predicate<ArbitraryTransactionData> isMeant) {
+        return this.downloads.values().stream().anyMatch(download -> isMeant.test(download.transactionData));
+    }
+
     /** How many go on right now that nobody has open. */
     int getLeftCount() {
         return this.leftCount;

@@ -161,6 +161,38 @@ public class MediaStreamResponseTests extends StreamingCommon {
         }
     }
 
+    /** A player asks for the start first. Others go on with a download, and wouldn't ask for the rest of an answer that is cut. */
+    @Test
+    public void testOtherServiceIsStreamedFromItsStartOnly() throws Exception {
+        PublishedVideo song = PublishedVideo.publish("alice", "alice", Service.FILE, "song", content, ArbitraryDataFile.CHUNK_SIZE);
+        song.putBackAll();
+        Files.delete(song.getChunkPath(4));
+        try (Connection connection = new Connection()) {
+            connection.ask("GET", "/arbitrary/FILE/alice/song", "bytes=5-");
+            Thread.sleep(500);
+            assertNull(manager.getRunning(Service.FILE, "alice", "song"));
+            song.putBack(4);
+            assertEquals(206, connection.readHeader());
+            assertEquals("bytes 5-2999999/3000000", connection.getHeader("Content-Range"));
+            assertSameBytes(Arrays.copyOfRange(content, 5, SIZE), connection.readBody());
+        }
+
+        PublishedVideo other = PublishedVideo.publish("alice", "alice", Service.FILE, "other", content, ArbitraryDataFile.CHUNK_SIZE);
+        other.putBackMetadata();
+        other.putBack(0);
+        other.putBack(LAST_CHUNK);
+        try (Connection connection = new Connection()) {
+            connection.ask("GET", "/arbitrary/FILE/alice/other", "bytes=0-1");
+            assertEquals(206, connection.readHeader());
+            assertSameBytes(Arrays.copyOf(content, 2), connection.readBody());
+            assertNotNull(manager.getRunning(Service.FILE, "alice", "other"));
+            // From then on also from any other place
+            connection.ask("GET", "/arbitrary/FILE/alice/other", "bytes=5-");
+            assertEquals(206, connection.readHeader());
+            assertEquals("bytes 5-2097156/3000000", connection.getHeader("Content-Range"));
+        }
+    }
+
     private static void assertAnswerAfter(long millis, Connection connection, String path, String range, int status) throws IOException {
         long started = System.nanoTime();
         connection.ask(path, range);
@@ -404,6 +436,8 @@ public class MediaStreamResponseTests extends StreamingCommon {
         assertFalse(startsStream("GET", Service.VIDEO, "", "bytes=0-1,5-6"));
         assertFalse(startsStream("HEAD", Service.VIDEO, "", "bytes=0-"));
         assertFalse(startsStream("GET", Service.DOCUMENT, "", "bytes=0-"));
+        assertTrue(startsStream("GET", Service.FILE, "", "bytes=0-"));
+        assertFalse("Most files are no video", startsStream("GET", Service.FILE, "", null));
         for (String query : List.of("rebuild=true", "encoding=base64", "attachment=true", "filepath=My%20video.mp4")) {
             assertFalse(query, startsStream("GET", Service.VIDEO, "?" + query, "bytes=0-"));
         }

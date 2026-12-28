@@ -88,6 +88,8 @@ public class ArbitraryDataStream {
     private final Path folder;
 
     private volatile State state = State.OPENING;
+    /** See isMedia(). */
+    private volatile boolean isMedia = false;
     private volatile long lastUsed = System.currentTimeMillis();
     private volatile long lastChecked = System.currentTimeMillis();
     /** Network time when somebody last asked for the data, not only for the status. */
@@ -535,6 +537,11 @@ public class ArbitraryDataStream {
         }
     }
 
+    /** Whether its start has arrived, and is that of a video or audio file. */
+    boolean isMedia() {
+        return this.isMedia;
+    }
+
     /** Ends it for all requests, unless it has ended already. */
     void end(State state) {
         this.lock.lock();
@@ -779,6 +786,7 @@ public class ArbitraryDataStream {
         if (!MediaFormat.isMedia(firstBytes)) {
             throw new NotStreamableException("Not video or audio, or encrypted by an app");
         }
+        this.isMedia = true;
         this.needed = this.getNeeded(this.decoder.getWritten(), this.getSize());
     }
 

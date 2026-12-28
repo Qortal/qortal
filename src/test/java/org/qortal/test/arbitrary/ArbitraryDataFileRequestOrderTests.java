@@ -775,6 +775,8 @@ public class ArbitraryDataFileRequestOrderTests {
                     return streamSignature58;
                 case "getWantedEndChunkCount":
                     return endChunkCount.get();
+                case "isActive":
+                    return true;
                 case "isAwaited":
                     return isAwaited.get();
                 case "getLastUsed":
@@ -1288,6 +1290,33 @@ public class ArbitraryDataFileRequestOrderTests {
         addChunks(batch, fourth);
         send(batch, all[0], all[1], all[2], fourth);
         assertEquals(chunks58.subList(7, 11), sendManager(fourth).hashes);
+    }
+
+    @Test
+    public void otherFilesDoNotWaitForTheirMetadata() throws Exception {
+        service = Service.FILE;
+        FakePeer peer = addPeer("127.0.0.1");
+        addStream("other", "another", new AtomicInteger(0), new AtomicBoolean(false));
+        Object batch = batch(transaction(true));
+        addPending(batch, metadata58, peer);
+        addChunks(batch, peer);
+        send(batch, peer);
+        assertEquals("Nobody plays it, so nothing waits for the metadata", WINDOW, sendManager(peer).hashes.size());
+    }
+
+    @Test
+    public void otherFilesAreRequestedInFileOrderIfTheyArePlayed() throws Exception {
+        service = Service.FILE;
+        FakePeer peer = addPeer("127.0.0.1");
+        saveMetadata(metadataBytes);
+        addStream("song", signature58, new AtomicInteger(0), new AtomicBoolean(true));
+        Object batch = batch(transaction(true));
+        addChunks(batch, peer);
+        send(batch, peer);
+        // Twice as many at once as somebody waits for it
+        List<String> expected = new ArrayList<>(chunks58.subList(0, 2 * WINDOW - 1));
+        expected.add(0, chunks58.get(CHUNK_COUNT - 1));
+        assertEquals(expected, sendManager(peer).hashes);
     }
 
     @Test

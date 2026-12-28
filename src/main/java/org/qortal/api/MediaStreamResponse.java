@@ -43,13 +43,18 @@ public class MediaStreamResponse {
 		return request.getMethod().equals("GET") && range != null && RANGE.matcher(range).matches();
 	}
 
+	/** As every player asks first. A download that goes on where it was cut off asks for the rest. */
+	public static boolean isFromStart(HttpServletRequest request) {
+		return request.getHeader("Range").startsWith("bytes=0-");
+	}
+
 	/**
 	 * @return false if nothing was sent, and the resource has to be built
 	 * @throws MissingDataException if nothing was sent, and the data isn't available
 	 */
 	public static boolean send(HttpServletRequest request, HttpServletResponse response, ServletContext context,
 			ArbitraryDataStream stream) throws InterruptedException, MissingDataException {
-		boolean isStart = request.getHeader("Range").startsWith("bytes=0-");
+		boolean isStart = isFromStart(request);
 		WaitingRequests waitingRequests = getWaitingRequests(context, isStart ? MAX_STARTING_REQUESTS : MAX_PLAYING_REQUESTS);
 		long started = System.nanoTime();
 		try {
