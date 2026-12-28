@@ -2,6 +2,7 @@ package org.qortal.data.arbitrary;
 
 import javax.xml.bind.annotation.XmlAccessType;
 import javax.xml.bind.annotation.XmlAccessorType;
+import java.util.List;
 import java.util.Map;
 
 import static java.util.Arrays.stream;
@@ -57,6 +58,23 @@ public class ArbitraryResourceStatus {
     /** How many of the chunks that it needs before it can be played are there, and about how many it needs. */
     private Integer localStartChunkCount;
     private Integer totalStartChunkCount;
+    /** Where it can be played without waiting for the download, in file order. Only set together with streamable. */
+    private List<LoadedPart> loadedParts;
+
+    /** From here to there, in percent of the file. */
+    @XmlAccessorType(XmlAccessType.FIELD)
+    public static class LoadedPart {
+        public float from;
+        public float to;
+
+        public LoadedPart() {
+        }
+
+        public LoadedPart(float from, float to) {
+            this.from = from;
+            this.to = to;
+        }
+    }
 
     public ArbitraryResourceStatus() {
     }
@@ -98,5 +116,9 @@ public class ArbitraryResourceStatus {
     public void setStartChunkCounts(int localStartChunkCount, int totalStartChunkCount) {
         this.localStartChunkCount = localStartChunkCount;
         this.totalStartChunkCount = totalStartChunkCount;
+    }
+
+    public void setLoadedParts(List<LoadedPart> loadedParts) {
+        this.loadedParts = loadedParts;
     }
 }

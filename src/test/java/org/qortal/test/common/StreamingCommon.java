@@ -62,6 +62,8 @@ public class StreamingCommon extends Common {
             FieldUtils.writeStaticField(Controller.class, "isStopping", false, true);
         }
         manager.cleanup(System.currentTimeMillis() + 60 * MINUTE);
+        manager.shutdown();
+        FieldUtils.writeField(manager, "scheduler", null, true);
         FieldUtils.writeField(manager, "isStopping", false, true);
         ArbitraryDataBuildManager.getInstance().arbitraryDataBuildQueue.clear();
         ArbitraryDataBuildManager.getInstance().arbitraryDataFailedBuilds.clear();

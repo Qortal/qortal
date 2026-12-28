@@ -90,6 +90,9 @@ public class ArbitraryDataFileListManager {
     /** After so many searches for a signature the reader has to wait longer than 15 seconds between them. */
     private static final int MAX_FREQUENT_SEARCHES = 12;
 
+    /** After a search of any kind, the replies have this much time before the next one for a download that has stopped. */
+    private static final long MIN_SEARCH_PAUSE = 15 * 1000L;
+
     /** Maximum number of seconds that a file list relay request is able to exist on the network */
     public static long RELAY_REQUEST_MAX_DURATION = 20000L;
     /** Maximum number of hops that a file list relay request is allowed to make */
@@ -456,6 +459,27 @@ public class ArbitraryDataFileListManager {
         boolean isTooOften = request != null && request.getA() >= MAX_FREQUENT_SEARCHES
                 && !this.shouldMakeFileListRequestForSignature(signature58);
         if (now - lastSearch <= pause || isTooOften) {
+            return false;
+        }
+
+        lastEarlySearches.put(signature58, now);
+        this.sendFileListRequest(arbitraryTransactionData, now);
+        return true;
+    }
+
+    /**
+     * Searches for a download that has stopped, see StartedDownloads. That has pauses of its own, so the reader's limits
+     * don't count here, nor is it counted as one of the reader's searches.
+     *
+     * @return false if anybody searched for it just now, or there is nobody to ask
+     */
+    boolean searchToContinue(ArbitraryTransactionData arbitraryTransactionData) {
+        String signature58 = Base58.encode(arbitraryTransactionData.getSignature());
+        Long now = NTP.getTime();
+        Triple<Integer, Integer, Long> request = arbitraryDataSignatureRequests.get(signature58);
+        long lastSearch = Math.max(lastEarlySearches.getOrDefault(signature58, 0L),
+                request != null && request.getC() != null ? request.getC() : 0L);
+        if (now == null || now - lastSearch <= MIN_SEARCH_PAUSE || NetworkData.getInstance().getImmutableHandshakedPeers().isEmpty()) {
             return false;
         }
 

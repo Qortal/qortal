@@ -7,6 +7,7 @@ import org.qortal.arbitrary.ArbitraryDataBuildQueueItem;
 import org.qortal.arbitrary.ArbitraryDataFile;
 import org.qortal.arbitrary.ArbitraryDataFile.ResourceIdType;
 import org.qortal.arbitrary.ArbitraryDataReader;
+import org.qortal.arbitrary.ArbitraryDataResource;
 import org.qortal.arbitrary.misc.Service;
 import org.qortal.controller.arbitrary.ArbitraryDataBuildManager;
 import org.qortal.controller.arbitrary.ArbitraryDataFileListManager;
@@ -15,10 +16,14 @@ import org.qortal.controller.arbitrary.ArbitraryDataStream;
 import org.qortal.controller.arbitrary.ArbitraryDataStream.State;
 import org.qortal.controller.arbitrary.ArbitraryDataStreamManager;
 import org.qortal.controller.arbitrary.WaitingRequests;
+import org.qortal.data.arbitrary.ArbitraryResourceStatus.Status;
 import org.qortal.data.transaction.ArbitraryTransactionData;
 import org.qortal.data.transaction.ArbitraryTransactionData.Compression;
 import org.qortal.data.transaction.ArbitraryTransactionData.DataType;
 import org.qortal.data.transaction.ArbitraryTransactionData.Method;
+import org.qortal.network.Peer;
+import org.qortal.repository.Repository;
+import org.qortal.repository.RepositoryManager;
 import org.qortal.settings.Settings;
 import org.qortal.test.common.Common;
 import org.qortal.test.common.PublishedVideo;
@@ -1557,6 +1562,36 @@ public class ArbitraryDataStreamTests extends StreamingCommon {
             requests.add(executor.submit(request));
         }
         return requests;
+    }
+
+    @Test
+    public void testStatusSaysDownloadingAsLongAsChunksArrive() throws Exception {
+        PublishedVideo video = PublishedVideo.publish("alice", "alice", "clip", content);
+        video.putBackMetadata();
+        video.putBack(0);
+        Map<String, Object> requests = (Map<String, Object>) FieldUtils.readField(ArbitraryDataFileListManager.getInstance(),
+                "arbitraryDataSignatureRequests", true);
+        requests.put(video.signature58, new Triple<>(1, 0, NTP.getTime() - 31 * 1000L));
+        assertEquals("The search is over", Status.MISSING_DATA, getStatus());
+
+        ArbitraryDataFileRequestThread requestThread = ArbitraryDataFileRequestThread.getInstance();
+        Object batch = addBatch(requestThread, video);
+        try {
+            assertEquals(Status.DOWNLOADING, getStatus());
+            FieldUtils.writeField(batch, "lastReceivedTime", NTP.getTime() - 31 * 1000L, true);
+            assertEquals("Nothing arrives any more", Status.MISSING_DATA, getStatus());
+            requestThread.onChunkReceived(video.signature58, "chunk", mock(Peer.class));
+            assertEquals(Status.DOWNLOADING, getStatus());
+        } finally {
+            getBatches(requestThread).remove(video.signature58);
+            requests.remove(video.signature58);
+        }
+    }
+
+    private static Status getStatus() throws Exception {
+        try (Repository repository = RepositoryManager.getRepository()) {
+            return new ArbitraryDataResource("alice", ResourceIdType.NAME, Service.VIDEO, "clip").getStatus(repository).getStatus();
+        }
     }
 
     private static ArbitraryDataReader createReader(String identifier) throws Exception {

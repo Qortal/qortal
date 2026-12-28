@@ -21,6 +21,7 @@ import org.qortal.settings.Settings;
 import org.qortal.transform.Transformer;
 import org.qortal.utils.ArbitraryTransactionUtils;
 import org.qortal.utils.Base58;
+import org.qortal.utils.DaemonThreadFactory;
 import org.qortal.utils.NTP;
 
 import java.io.IOException;
@@ -33,6 +34,9 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 /**
@@ -53,8 +57,12 @@ public class ArbitraryDataStreamManager {
     private static final long EXPIRY = 10 * 60 * 1000L;
     /** The player of a video that nobody asked for in this time is probably closed. */
     private static final long LEFT_TIME = 15 * 1000L;
+    /** What arrives is decoded, and searched for more often, until nobody has asked for it in this time. */
+    private static final long OPEN_TIME = 60 * 1000L;
     /** So many requests keep a peer busy, but the next video that somebody opens doesn't wait for long. */
     private static final int MAX_REQUESTS_IF_LEFT = 4;
+    /** All of those together, as far as each can have one. */
+    private static final int MAX_REQUESTS_OF_ALL_LEFT = 8;
     /** Long enough that a player which asks again doesn't bring back what was deleted just now. */
     private static final long CANCELLED_EXPIRY = 30 * 1000L;
 
@@ -62,6 +70,9 @@ public class ArbitraryDataStreamManager {
     private final Map<List<Object>, ArbitraryDataStream> streams = new HashMap<>();
     private int startedCount = 0;
     private boolean isStopping = false;
+
+    private final StartedDownloads startedDownloads = new StartedDownloads();
+    private ScheduledExecutorService scheduler = null;
 
     private ArbitraryDataStreamManager() {
     }
@@ -77,6 +88,43 @@ public class ArbitraryDataStreamManager {
         } catch (IOException e) {
             LOGGER.debug("Unable to delete old streams: {}", e.getMessage());
         }
+        if (Settings.getInstance().isQdnStreamingEnabled()) {
+            this.scheduler = Executors.newSingleThreadScheduledExecutor(new DaemonThreadFactory("QDN streams", Thread.NORM_PRIORITY));
+            this.scheduler.scheduleWithFixedDelay(() -> runSafely(this::decodeArrived), 1, 1, TimeUnit.SECONDS);
+            this.scheduler.scheduleWithFixedDelay(() -> runSafely(this::continueDownloads), 10, 10, TimeUnit.SECONDS);
+        }
+    }
+
+    private static void runSafely(Runnable task) {
+        try {
+            task.run();
+        } catch (Throwable e) {
+            // The scheduler never runs it again after one that gets out
+            LOGGER.error("Error in the streams of videos: {}", e.getMessage(), e);
+        }
+    }
+
+    /** For the videos that are open now: see ArbitraryDataStream.decodeArrived. */
+    void decodeArrived() {
+        List<ArbitraryDataStream> open;
+        long now = System.currentTimeMillis();
+        synchronized (this) {
+            open = this.streams.values().stream()
+                    .filter(stream -> now - stream.getLastUsed() < OPEN_TIME)
+                    .collect(Collectors.toList());
+        }
+        open.forEach(ArbitraryDataStream::decodeArrived);
+    }
+
+    /** See StartedDownloads. */
+    void continueDownloads() {
+        Long now = NTP.getTime();
+        if (now != null) {
+            this.startedDownloads.continueAll(now, signature58 -> {
+                ArbitraryDataStream stream = this.find(signature58);
+                return stream != null && System.currentTimeMillis() - stream.getLastUsed() < OPEN_TIME;
+            }, this.isAnyAwaited());
+        }
     }
 
     /** Ends all streams, so that no decoded data stays on the disk. */
@@ -87,6 +135,10 @@ public class ArbitraryDataStreamManager {
             all = new ArrayList<>(this.streams.values());
             this.streams.clear();
         }
+        if (this.scheduler != null) {
+            this.scheduler.shutdownNow();
+        }
+        this.startedDownloads.clear();
         for (ArbitraryDataStream stream : all) {
             // Not ENDED: a build that is running would start again without the stream, and be cut off by the exit
             stream.end(State.CANCELLED);
@@ -115,6 +167,13 @@ public class ArbitraryDataStreamManager {
         Long now = NTP.getTime();
         if (stream != null && now != null) {
             stream.setLastWanted(now);
+            if (stream.isActive()) {
+                this.startedDownloads.add(stream.getTransactionData(), now);
+                if (stream.getState() == State.CANCELLED) {
+                    // In the meantime
+                    this.startedDownloads.remove(stream.getSignature58());
+                }
+            }
         }
         return stream;
     }
@@ -180,6 +239,15 @@ public class ArbitraryDataStreamManager {
         }
     }
 
+    /** Whether it may still be stored, and is the latest version. */
+    static boolean isWanted(ArbitraryTransactionData transactionData) throws DataException {
+        if (!ArbitraryDataStorageManager.getInstance().canStoreData(transactionData)) {
+            return false;
+        }
+        ArbitraryTransactionData latest = getLatestTransaction(transactionData.getService(), transactionData.getName(), transactionData.getIdentifier());
+        return latest != null && Arrays.equals(latest.getSignature(), transactionData.getSignature());
+    }
+
     private static boolean isStreamable(ArbitraryTransactionData transactionData) throws DataException {
         byte[] secret = transactionData.getSecret();
         return Settings.getInstance().isQdnEnabled()
@@ -235,6 +303,8 @@ public class ArbitraryDataStreamManager {
         if (stream != null) {
             stream.end(State.CANCELLED);
         }
+        // Not before the stream has ended: a request may add it as long as that runs
+        this.startedDownloads.remove(signature58);
     }
 
     /** See ArbitraryDataStream.takeOutput. */
@@ -266,20 +336,25 @@ public class ArbitraryDataStreamManager {
         if (this.isAwaited(signature58)) {
             return Integer.MAX_VALUE;
         }
-        synchronized (this) {
-            if (this.streams.values().stream().anyMatch(ArbitraryDataStream::isAwaited)) {
-                return 1;
-            }
+        if (this.isAnyAwaited()) {
+            return 1;
         }
         ArbitraryDataStream stream = this.find(signature58);
-        boolean isLeft = stream != null && System.currentTimeMillis() - stream.getLastUsed() > LEFT_TIME;
-        return isLeft ? MAX_REQUESTS_IF_LEFT : Integer.MAX_VALUE;
+        // Its download may take longer than the stream is kept
+        boolean isLeft = stream != null ? System.currentTimeMillis() - stream.getLastUsed() > LEFT_TIME
+                : this.startedDownloads.contains(signature58);
+        int share = MAX_REQUESTS_OF_ALL_LEFT / Math.max(this.startedDownloads.getLeftCount(), 1);
+        return isLeft ? Math.max(Math.min(share, MAX_REQUESTS_IF_LEFT), 1) : Integer.MAX_VALUE;
     }
 
     /** Whether a player waits for this video or audio file right now. */
     public synchronized boolean isAwaited(String signature58) {
         return this.streams.values().stream()
                 .anyMatch(stream -> stream.getSignature58().equals(signature58) && stream.isAwaited());
+    }
+
+    private synchronized boolean isAnyAwaited() {
+        return this.streams.values().stream().anyMatch(ArbitraryDataStream::isAwaited);
     }
 
     private synchronized ArbitraryDataStream find(String signature58) {

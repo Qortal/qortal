@@ -185,6 +185,12 @@ public class ArbitraryDataFileRequestThread {
         return signatureBatches.containsKey(signature58);
     }
 
+    /** Whether a chunk of it has arrived since then, or its download has begun. */
+    public boolean hasReceivedSince(String signature58, long time) {
+        SignatureBatch batch = signatureBatches.get(signature58);
+        return batch != null && batch.lastReceivedTime > time;
+    }
+
     /**
      * Called when a chunk is successfully received and saved. Removes the chunk from the batch's
      * pending set so it is no longer retried, and asks for the next ones soon.

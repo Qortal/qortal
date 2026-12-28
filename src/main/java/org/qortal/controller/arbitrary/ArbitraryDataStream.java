@@ -14,6 +14,7 @@ import org.qortal.arbitrary.stream.ZipChunkDecoder;
 import org.qortal.arbitrary.stream.ZipDirectory;
 import org.qortal.arbitrary.stream.ZipEndDecoder;
 import org.qortal.arbitrary.stream.ZipMediaDecoder;
+import org.qortal.data.arbitrary.ArbitraryResourceStatus.LoadedPart;
 import org.qortal.data.transaction.ArbitraryTransactionData;
 import org.qortal.repository.DataException;
 import org.qortal.utils.Base58;
@@ -30,6 +31,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
@@ -115,7 +117,8 @@ public class ArbitraryDataStream {
     private volatile ZipChunkDecoder chunkDecoder;
     private MessageDigest completeHash;
     private OutputStream output;
-    private int nextChunk = 0;
+    /** Those before it are decoded. */
+    private volatile int nextChunk = 0;
     /** How many chunks there are per byte of the file, going by those that are decoded. */
     private volatile double chunksPerByte = 0;
     private boolean isComplete = false;
@@ -163,10 +166,10 @@ public class ArbitraryDataStream {
         Object place = null;
         try {
             while (true) {
+                this.noteUse();
                 if (this.hasEnded()) {
                     return -1;
                 }
-                this.lastUsed = System.currentTimeMillis();
                 long available = this.available;
                 if (available > position) {
                     return available - position;
@@ -211,10 +214,10 @@ public class ArbitraryDataStream {
         long started = System.nanoTime();
         long available;
         do {
+            this.noteUse();
             if (this.hasEnded()) {
                 return false;
             }
-            this.lastUsed = System.currentTimeMillis();
             available = this.available;
             if (available > 0) {
                 long size = this.getSize();
@@ -338,6 +341,54 @@ public class ArbitraryDataStream {
     }
 
     /**
+     * Where a player can go without waiting for the download, in file order. A deflated file can only be read as far as
+     * nothing is missing before it: see decodeArrived().
+     *
+     * @return null if that isn't known yet, or the stream has ended
+     */
+    public List<LoadedPart> getLoadedParts() {
+        if (this.state == State.TAKEN) {
+            return Collections.singletonList(new LoadedPart(0, 100));
+        }
+        ChunkFiles chunks = this.chunks;
+        if (chunks == null || this.hasEnded()) {
+            return null;
+        }
+        if (this.chunkDecoder == null) {
+            long available = this.available;
+            return available > 0 ? Collections.singletonList(new LoadedPart(0, 100f * available / this.getSize())) : Collections.emptyList();
+        }
+
+        List<LoadedPart> parts = new ArrayList<>();
+        int count = chunks.getCount();
+        for (int first = 0, next; first < count; first = next + 1) {
+            next = first;
+            while (next < count && (next < this.nextChunk || chunks.isThere(next))) {
+                next++;
+            }
+            if (next > first) {
+                float percentPerChunk = 100f * ArbitraryDataFile.CHUNK_SIZE / chunks.getSize();
+                parts.add(new LoadedPart(first * percentPerChunk, Math.min(next * percentPerChunk, 100)));
+            }
+        }
+        return parts;
+    }
+
+    /**
+     * Decodes what has arrived, while a player or page is open: somebody may go there any moment, and in a deflated file
+     * that takes all that is before it. The build needs it as well.
+     */
+    void decodeArrived() {
+        long started = System.nanoTime();
+        // Leaves room for the missing chunks, as a stream ends when there is too little
+        long neededSpace = MIN_FREE_SPACE + this.transactionData.getSize();
+        while (this.state == State.RUNNING && System.nanoTime() - started < MAX_STATUS_TIME_NS
+                && this.folder.toFile().getUsableSpace() > neededSpace && this.decodeNextChunk(this.available)) {
+            // Requests get their turn after each chunk
+        }
+    }
+
+    /**
      * Searches again if nobody has answered yet: Q-Tube only asks for the download again when something has arrived.
      * Once somebody has, the download itself searches when it gets stuck.
      * But a page may go on asking for the status for hours. So only for some minutes after the reader's last search,
@@ -403,8 +454,19 @@ public class ArbitraryDataStream {
         return this.state == State.TAKEN && !Files.exists(this.file);
     }
 
+    /** If it has ended, whoever asks waits for the complete file. */
+    private void noteUse() {
+        if (this.state != State.CANCELLED) {
+            this.lastUsed = System.currentTimeMillis();
+        }
+    }
+
     private boolean hasEnded() {
         return this.state == State.ENDED || this.state == State.CANCELLED;
+    }
+
+    ArbitraryTransactionData getTransactionData() {
+        return this.transactionData;
     }
 
     String getSignature58() {

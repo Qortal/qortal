@@ -369,10 +369,9 @@ public class ArbitraryDataResource {
                 return true;
             }
 
-            // FUTURE: we may want to check for file hashes (including the metadata file hash) in
-            // ArbitraryDataManager.arbitraryDataFileRequests and return true if one is found.
-
-            return false;
+            // It goes on for as long as chunks arrive, without another request
+            return ArbitraryDataFileRequestThread.getInstance()
+                    .hasReceivedSince(Base58.encode(this.transaction.getSignature()), now - 30 * 1000L);
 
         } catch (DataException e) {
             return false;

@@ -404,6 +404,7 @@ public class ArbitraryResource {
 			if (startChunkCounts != null) {
 				status.setStartChunkCounts(startChunkCounts[0], startChunkCounts[1]);
 			}
+			status.setLoadedParts(stream.getLoadedParts());
 		}
 		return status;
 	}

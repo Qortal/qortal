@@ -456,6 +456,7 @@ A file of the service VIDEO or AUDIO can be played before all of it is downloade
 - Once `status` is `READY` or `streamable` is `true`, load `/arbitrary/{service}/{name}/{identifier}`, without `async`, in a `<video>` or `<audio>` element. Don't change its `src` after that.
 - `streamable` is `false` or missing if the file can't be played yet, or isn't streamed at all. Then wait for `READY`.
 - While `streamable` is `false`, `localStartChunkCount` is how many of the chunks that a player needs to start are there already, and `totalStartChunkCount` about how many it needs. Both are missing until that is known.
+- `loadedParts` lists the parts that can be played without waiting for the download, e.g. for a player's timeline: `[{"from": 0, "to": 12.5}]`, in percent of the file. It is missing until that is known, and once `status` is `READY`, as all of the file is there then. The node fetches the rest by itself, also while nothing plays.
 
 ### Get QDN resource properties
 ```
