@@ -1,6 +1,6 @@
 package org.qortal.crosschain;
 
-import cash.z.wallet.sdk.rpc.CompactFormats.CompactBlock;
+import pirate.wallet.sdk.rpc.CompactFormats.CompactBlock;
 
 import java.util.List;
 import java.util.Optional;
@@ -8,9 +8,19 @@ import java.util.Set;
 
 public abstract class BitcoinyBlockchainProvider {
 
+	/** Raw address history where the provider supports it; used to verify legacy spent outpoints. */
+	public List<byte[]> getRawAddressTransactions(String address, boolean includeUnconfirmed) throws ForeignBlockchainException {
+		throw new ForeignBlockchainException("Raw address history is unavailable for this provider");
+	}
+
 	public static final boolean INCLUDE_UNCONFIRMED = true;
 	public static final boolean EXCLUDE_UNCONFIRMED = false;
 	public static final String EMPTY = "";
+
+	/** Current relay floor in atomic units per 1000 bytes. Unavailable policy must not become zero. */
+	public long getMinimumRelayFeePerKb() throws ForeignBlockchainException {
+		throw new ForeignBlockchainException("Network relay fee is unavailable for this provider");
+	}
 
 	/** Sets the blockchain using this provider instance */
 	public abstract void setBlockchain(Bitcoiny blockchain);
@@ -61,6 +71,11 @@ public abstract class BitcoinyBlockchainProvider {
 
 	/** Broadcasts raw, serialized, transaction bytes to network, returning success/failure. */
 	public abstract void broadcastTransaction(byte[] rawTransaction) throws ForeignBlockchainException;
+
+    /** Broadcast a locally signed transaction, binding the acknowledgement to its ID. */
+    public void broadcastTransaction(byte[] rawTransaction, String expectedTxId) throws ForeignBlockchainException {
+        throw new ForeignBlockchainException("Verified broadcast unsupported by provider");
+    }
 
 	public abstract Set<ChainableServer> getServers();
 
