@@ -38,6 +38,8 @@ import org.qortal.controller.arbitrary.ArbitraryDataHostMonitor;
 import org.qortal.controller.arbitrary.ArbitraryDataManager;
 import org.qortal.controller.arbitrary.ArbitraryDataRenderManager;
 import org.qortal.controller.arbitrary.ArbitraryDataStorageManager;
+import org.qortal.controller.arbitrary.ArbitraryDataStream;
+import org.qortal.controller.arbitrary.ArbitraryDataStreamManager;
 import org.qortal.controller.arbitrary.ArbitraryMetadataManager;
 import org.qortal.data.account.AccountData;
 import org.qortal.data.arbitrary.AdvancedStringMatcher;
@@ -51,7 +53,6 @@ import org.qortal.data.arbitrary.ArbitraryResourceRequest;
 import org.qortal.data.arbitrary.ArbitraryResourceStatus;
 import org.qortal.data.arbitrary.IndexCache;
 import org.qortal.data.naming.NameData;
-import org.qortal.data.network.PeerData;
 import org.qortal.data.transaction.ArbitraryHostedDataInfo;
 import org.qortal.data.transaction.ArbitraryHostedDataItemInfo;
 import org.qortal.data.transaction.ArbitraryTransactionData;
@@ -96,6 +97,7 @@ import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.concurrent.TimeUnit;
@@ -339,7 +341,7 @@ public class ArbitraryResource {
 		if (!Settings.getInstance().isQDNAuthBypassEnabled())
 			Security.requirePriorAuthorizationOrApiKey(request, name, service, null, null);
 
-		return ArbitraryTransactionUtils.getStatus(service, name, null, build, true);
+		return getStatus(service, name, null, build);
 	}
 
 	@GET
@@ -382,14 +384,35 @@ public class ArbitraryResource {
 		if (!Settings.getInstance().isQDNAuthBypassEnabled())
 			Security.requirePriorAuthorizationOrApiKey(request, name, service, identifier, null);
 
-		return ArbitraryTransactionUtils.getStatus(service, name, identifier, build, true);
+		return getStatus(service, name, identifier, build);
+	}
+
+	private static ArbitraryResourceStatus getStatus(Service service, String name, String identifier, Boolean build) {
+		ArbitraryDataStream stream = null;
+		try {
+			// Before the status, or a build that finishes in between would look like a stream that has ended
+			stream = ArbitraryDataStreamManager.getInstance().getRunning(service, name, identifier);
+		} catch (DataException e) {
+			LOGGER.debug("Unable to check the stream of {} {} {}: {}", service, name, identifier, e.getMessage());
+		}
+		ArbitraryResourceStatus status = ArbitraryTransactionUtils.getStatus(service, name, identifier, build, true);
+		if (stream != null && status != null && status.getStatus() != ArbitraryResourceStatus.Status.READY
+				&& status.getStatus() != ArbitraryResourceStatus.Status.BLOCKED) {
+			boolean canStart = stream.canStart();
+			status.setStreamable(canStart);
+			int[] startChunkCounts = canStart ? null : stream.getStartChunkCounts();
+			if (startChunkCounts != null) {
+				status.setStartChunkCounts(startChunkCounts[0], startChunkCounts[1]);
+			}
+		}
+		return status;
 	}
 
 	@GET
 	@Path("/resource/request/peers/{service}/{name}")
 	@Operation(
 			summary = "Get peer information for an active file request (default resource)",
-			description = "Returns detailed information about peers available for downloading chunks for the specified resource (default/latest). Each peer includes how many chunks they have available. Returns empty result if no active request is found.",
+			description = "Returns detailed information about connected peers that have chunks for the specified resource (default/latest), or have sent some. Each peer includes how many chunks they have available, and how many they have sent. Returns empty result if no active request is found.",
 			responses = {
 					@ApiResponse(
 							content = @Content(
@@ -410,7 +433,7 @@ public class ArbitraryResource {
 	@Path("/resource/request/peers/{service}/{name}/{identifier}")
 	@Operation(
 			summary = "Get peer information for an active file request",
-			description = "Returns detailed information about peers available for downloading chunks for the specified resource. Each peer includes how many chunks they have available. Returns empty result if no active request is found.",
+			description = "Returns detailed information about connected peers that have chunks for the specified resource, or have sent some. Each peer includes how many chunks they have available, and how many they have sent. Returns empty result if no active request is found.",
 			responses = {
 					@ApiResponse(
 							content = @Content(
@@ -438,18 +461,18 @@ public class ArbitraryResource {
 			String signature58 = Base58.encode(transactionData.getSignature());
 			
 			// Get detailed peer information
-			Map<PeerData, ArbitraryDataFileRequestThread.PeerDetails> peerDetailsMap = 
+			Collection<ArbitraryDataFileRequestThread.PeerDetails> peerDetailsList =
 				ArbitraryDataFileRequestThread.getInstance().getDetailedPeersForSignature(signature58);
 			
-			if (peerDetailsMap == null || peerDetailsMap.isEmpty()) {
+			if (peerDetailsList == null || peerDetailsList.isEmpty()) {
 				return new PeerCountInfo(0);
 			}
 			
 			// Convert to PeerInfo list
 			List<PeerInfo> peerInfoList = new ArrayList<>();
-			for (Map.Entry<PeerData, ArbitraryDataFileRequestThread.PeerDetails> entry : peerDetailsMap.entrySet()) {
-				Peer peer = entry.getValue().peer;
-				boolean isDirect = entry.getValue().isDirect;
+			for (ArbitraryDataFileRequestThread.PeerDetails details : peerDetailsList) {
+				Peer peer = details.peer;
+				boolean isDirect = details.isDirect;
 				
 				// Get last 10 digits of node ID
 				String nodeId = peer.getPeersNodeId();
@@ -471,7 +494,7 @@ public class ArbitraryResource {
 					}
 				}
 				
-				peerInfoList.add(new PeerInfo(id, speed, isDirect, entry.getValue().chunksAvailable));
+				peerInfoList.add(new PeerInfo(id, speed, isDirect, details.chunksAvailable, details.chunksReceived));
 			}
 			
 			// Sort by speed (HIGH first, then LOW, then IDLE) then by id for consistent ordering
@@ -2161,7 +2184,12 @@ public String finalizeUpload(
 	
 			// Loop until we have data
 			if (async) {
-				// Asynchronous
+				// Asynchronous. If it can be streamed, the status tells when there is enough to play it
+				try {
+					ArbitraryDataStreamManager.getInstance().getOrStart(service, name, identifier);
+				} catch (DataException | RuntimeException e) {
+					LOGGER.debug("Unable to stream {} {} {}: {}", service, name, identifier, e.toString());
+				}
 				arbitraryDataReader.loadAsynchronously(false, 1);
 			} else {
 				// Synchronous
@@ -2206,6 +2234,10 @@ public String finalizeUpload(
 					// Need to validate or rebuild
 					// This includes: new data, stale cache, updates, or explicit rebuild
 					try {
+						if (!rebuild && encoding == null && !attachment && filepath == null
+								&& this.sendFromStream(service, name, identifier)) {
+							return;
+						}
 						loadWithRetries(arbitraryDataReader, rebuild, maxAttempts, 60_000L);
 					} catch (MissingDataException e) {
 						throw ApiExceptionFactory.INSTANCE.createCustomException(request, ApiError.INVALID_CRITERIA, "Data unavailable. Please try again later.");
@@ -2406,6 +2438,20 @@ public String finalizeUpload(
 	}
 	
 	
+	/** @return false if nothing was sent, so that the resource has to be loaded */
+	private boolean sendFromStream(Service service, String name, String identifier) throws InterruptedException, MissingDataException {
+		if (!MediaStreamResponse.isPlayerRequest(request)) {
+			return false;
+		}
+		try {
+			ArbitraryDataStream stream = ArbitraryDataStreamManager.getInstance().getOrStart(service, name, identifier);
+			return stream != null && MediaStreamResponse.send(request, response, context, stream);
+		} catch (DataException | RuntimeException e) {
+			LOGGER.debug("Unable to stream {} {} {}: {}", service, name, identifier, e.toString());
+			return response.isCommitted();
+		}
+	}
+
 	/** Bound retries and queued-build polling without spinning on HTTP worker threads.
 	 * An individual synchronous load still owns its existing I/O timeouts. */
 	static void loadWithRetries(ArbitraryDataReader reader, boolean rebuild, int maxRetries, long timeoutMillis)

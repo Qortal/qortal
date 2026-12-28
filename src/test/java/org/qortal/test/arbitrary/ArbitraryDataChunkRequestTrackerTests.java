@@ -758,16 +758,56 @@ public class ArbitraryDataChunkRequestTrackerTests {
         for (int i = 0; i < 3; i++) {
             tracker.onRequested("x" + i, OTHER_FILE, OTHER_PEER, ID, START);
         }
-        Map<String, Integer> rooms = tracker.getRooms(FILE, Arrays.asList(PEER, OTHER_PEER));
+        Map<String, Integer> rooms = tracker.getRooms(FILE, Arrays.asList(PEER, OTHER_PEER), Integer.MAX_VALUE);
         assertEquals(2, rooms.size());
         assertEquals(tracker.getRoom(FILE, PEER), (int) rooms.get(PEER));
         assertEquals(tracker.getRoom(FILE, OTHER_PEER), (int) rooms.get(OTHER_PEER));
         assertEquals(2, rooms.get(OTHER_PEER) - rooms.get(PEER));
+        assertEquals(Map.of(PEER, 0, OTHER_PEER, 1), tracker.getRooms(FILE, Arrays.asList(PEER, OTHER_PEER), 1));
+        assertEquals("The window counts too", rooms, tracker.getRooms(FILE, Arrays.asList(PEER, OTHER_PEER), 100));
 
         assertTrue(tracker.getPeersBusyWithOthers(FILE).isEmpty());
         tracker.onRequested("x3", OTHER_FILE, OTHER_PEER, ID, START);
         assertEquals(Collections.singleton(OTHER_PEER), tracker.getPeersBusyWithOthers(FILE));
         assertTrue(tracker.getPeersBusyWithOthers(OTHER_FILE).isEmpty());
+    }
+
+    @Test
+    public void moreAtFirstWhileAPlayerWaits() {
+        assertEquals(4, tracker.getRoom(FILE, PEER));
+        for (int i = 0; i < 3; i++) {
+            tracker.onRequested("x" + i, OTHER_FILE, OTHER_PEER, ID, START);
+        }
+        ask(START, "a");  // Its metadata, usually
+        tracker.startQuickly(FILE, Arrays.asList(PEER, OTHER_PEER));
+        assertEquals(7, tracker.getRoom(FILE, PEER));
+        assertEquals("What it has left to send of others counts", 5, tracker.getRoom(FILE, OTHER_PEER));
+        assertEquals("Only for this one", 4, tracker.getRoom("another", PEER));
+        for (int i = 3; i < 20; i++) {
+            tracker.onRequested("x" + i, OTHER_FILE, OTHER_PEER, ID, START);
+        }
+        tracker.startQuickly(FILE, Arrays.asList(PEER, OTHER_PEER));
+        assertEquals("Never less than before", 5, tracker.getRoom(FILE, OTHER_PEER));
+
+        // From the first chunk on, the peer's answers tell how many it can have
+        receive(START + 1_000L, "a");
+        assertEquals(9, tracker.getRoom(FILE, PEER));
+        ask(START + 1_000L, "b", "c");
+        receive(START + 9_500L, "b");
+        receive(START + 9_600L, "c");
+        assertEquals(7, tracker.getRoom(FILE, PEER));
+        tracker.startQuickly(FILE, Arrays.asList(PEER, OTHER_PEER));
+        assertEquals(7, tracker.getRoom(FILE, PEER));
+    }
+
+    @Test
+    public void noMoreForAPeerThatDoesNotAnswer() {
+        tracker.startQuickly(FILE, Collections.singleton(PEER));
+        ask(START, "a");
+        tracker.removeLostRequests(START + 12_001L);
+        assertEquals(1, tracker.getRoom(FILE, PEER));
+        tracker.startQuickly(FILE, Collections.singleton(PEER));
+        assertEquals(1, tracker.getRoom(FILE, PEER));
     }
 
     private void ask(long time, String... hashes) {

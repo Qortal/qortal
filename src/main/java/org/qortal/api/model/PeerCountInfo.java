@@ -15,8 +15,8 @@ import java.util.List;
 public class PeerCountInfo {
 
 	/**
-	 * The number of unique peers available for downloading chunks
-	 * for the specified resource.
+	 * The number of unique connected peers that have chunks
+	 * for the specified resource, or have sent some.
 	 * <p>
 	 * Returns 0 if no active request is found or no peers are available.
 	 */

@@ -14,6 +14,8 @@ import org.qortal.controller.Controller;
 import org.qortal.controller.arbitrary.ArbitraryDataFileListManager;
 import org.qortal.controller.arbitrary.ArbitraryDataFileManager;
 import org.qortal.controller.arbitrary.ArbitraryDataFileRequestThread;
+import org.qortal.controller.arbitrary.ArbitraryDataStream;
+import org.qortal.controller.arbitrary.ArbitraryDataStreamManager;
 import org.qortal.crypto.Crypto;
 import org.qortal.data.arbitrary.ArbitraryFileListResponseInfo;
 import org.qortal.data.network.PeerData;
@@ -66,6 +68,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
@@ -77,6 +80,7 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 
 /**
@@ -92,6 +96,7 @@ public class ArbitraryDataFileRequestOrderTests {
 
     private static final int CHUNK_COUNT = 40;
     private static final int WINDOW = 4;  // Requests a peer gets at first
+    private static final int WINDOW_FOR_PLAYERS = 8;  // The same if a player waits
     private static final List<String> CHUNKS58 = IntStream.range(0, CHUNK_COUNT)
             .mapToObj(index -> Base58.encode(Crypto.digest(chunk(index)))).collect(Collectors.toList());
 
@@ -596,6 +601,149 @@ public class ArbitraryDataFileRequestOrderTests {
         send(batch, peer);
         assertEquals(chunks58.subList(3, 7), sendManager(peer).hashes.subList(4, 8));
         assertEquals(8, sendManager(peer).hashes.size());
+    }
+
+    @Test
+    public void whatAPlayerNeedsIsRequestedFirst() throws Exception {
+        List<FakePeer> holders = new ArrayList<>();
+        for (int i = 1; i <= 8; i++) {
+            holders.add(addPeer("127.0.0." + i));
+        }
+        saveMetadata(metadataBytes);
+        Object batch = batch(transaction(true));
+        long started = NTP.getTime();
+        addChunks(batch, holders.toArray(new FakePeer[0]));
+
+        // It isn't known yet whether the index is at the end: only the first ones are requested
+        AtomicInteger wantedEnd = new AtomicInteger(-1);
+        streamWants(wantedEnd);
+        advance(started - NTP.getTime()); // On a busy computer all this takes seconds
+        send(batch, holders.toArray(new FakePeer[0]));
+        Set<String> first = new HashSet<>(chunks58.subList(0, 11));
+        first.add(chunks58.get(CHUNK_COUNT - 1));
+        assertEquals(first, requestedChunks());
+
+        // The first chunk told that it is
+        wantedEnd.set(6);
+        receive(batch, 0, holders.get(0));
+        send(batch, holders.toArray(new FakePeer[0]));
+        Set<String> withEnd = new HashSet<>(first);
+        withEnd.addAll(chunks58.subList(CHUNK_COUNT - 6, CHUNK_COUNT));
+        assertTrue(requestedChunks().containsAll(withEnd));
+    }
+
+    @Test
+    public void nobodyWaitsLongForTheFirstChunk() throws Exception {
+        List<FakePeer> holders = new ArrayList<>();
+        for (int i = 1; i <= 8; i++) {
+            holders.add(addPeer("127.0.0." + i));
+        }
+        saveMetadata(metadataBytes);
+        Object batch = batch(transaction(true));
+        addChunks(batch, holders.toArray(new FakePeer[0]));
+        streamWants(new AtomicInteger(-1));
+        send(batch, holders.toArray(new FakePeer[0]));
+        assertEquals(12, requestedChunks().size());
+        advance(15_001L);
+        send(batch, holders.toArray(new FakePeer[0]));
+        assertTrue(requestedChunks().size() > 12);
+    }
+
+    @Test
+    public void aPlayerWaitsLongerForTheMetadata() throws Exception {
+        // Without it any chunk is asked for, and those would keep the peer busy when it comes
+        FakePeer peer = addPeer("127.0.0.1");
+        streamWants(new AtomicInteger(-1));
+        Object batch = batch(transaction(true), NTP.getTime() - 6_000L);
+        addChunks(batch, peer);
+        addPending(batch, metadata58, peer);
+        send(batch, peer);
+        assertEquals(Collections.singletonList(metadata58), sendManager(peer).hashes);
+
+        write(batch, "firstSeenTime", NTP.getTime() - 15_001L);
+        send(batch, peer);
+        assertEquals(WINDOW_FOR_PLAYERS, sendManager(peer).hashes.size());
+    }
+
+    @Test
+    public void whileAPlayerWaitsForAnotherVideoThisOneGoesOnSlowly() throws Exception {
+        FakePeer peer = addPeer("127.0.0.1");
+        FakePeer other = addPeer("127.0.0.2");
+        saveMetadata(metadataBytes);
+        Object batch = batch(transaction(true));
+        addChunks(batch, peer, other);
+        AtomicBoolean isOtherAwaited = new AtomicBoolean(true);
+        addStream("other", "another", new AtomicInteger(0), isOtherAwaited);
+        send(batch, peer, other);
+        send(batch, peer, other);
+        assertEquals(1, sendManager(peer).hashes.size());
+        assertEquals(1, sendManager(other).hashes.size());
+
+        // It never stops
+        advance(500L);
+        receive(batch, chunks58.indexOf(sendManager(peer).hashes.get(0)), peer);
+        send(batch, peer, other);
+        assertEquals(2, sendManager(peer).hashes.size());
+        assertEquals(1, sendManager(other).hashes.size());
+
+        isOtherAwaited.set(false);
+        send(batch, peer, other);
+        assertTrue(sendManager(peer).hashes.size() >= 1 + WINDOW);
+        assertEquals(WINDOW, sendManager(other).hashes.size());
+    }
+
+    @Test
+    public void aPeerIsAskedForMoreAtFirstIfAPlayerWaits() throws Exception {
+        FakePeer peer = addPeer("127.0.0.1");
+        saveMetadata(metadataBytes);
+        addStream("other", "another", new AtomicInteger(0), new AtomicBoolean(true));
+        streamWants(new AtomicInteger(0));
+        Object batch = batch(transaction(true));
+        addChunks(batch, peer);
+        send(batch, peer);
+        assertEquals(WINDOW_FOR_PLAYERS, sendManager(peer).hashes.size());
+    }
+
+    @Test
+    public void otherServicesDoNotWaitForAPlayer() throws Exception {
+        FakePeer peer = addPeer("127.0.0.1");
+        service = Service.WEBSITE;
+        saveMetadata(metadataBytes);
+        addStream("other", "another", new AtomicInteger(0), new AtomicBoolean(true));
+        Object batch = batch(transaction(true));
+        addChunks(batch, peer);
+        send(batch, peer);
+        assertEquals(WINDOW, sendManager(peer).hashes.size());
+    }
+
+    private Set<String> requestedChunks() {
+        return sendManagers.stream().flatMap(manager -> manager.hashes.stream()).collect(Collectors.toSet());
+    }
+
+    /** Somebody plays the video. */
+    private void streamWants(AtomicInteger endChunkCount) throws Exception {
+        addStream("test", signature58, endChunkCount, new AtomicBoolean(true));
+    }
+
+    @SuppressWarnings("unchecked")
+    private void addStream(String key, String streamSignature58, AtomicInteger endChunkCount, AtomicBoolean isAwaited) throws Exception {
+        ArbitraryDataStream stream = mock(ArbitraryDataStream.class, invocation -> {
+            switch (invocation.getMethod().getName()) {
+                case "getSignature58":
+                    return streamSignature58;
+                case "getWantedEndChunkCount":
+                    return endChunkCount.get();
+                case "isAwaited":
+                    return isAwaited.get();
+                case "getLastUsed":
+                    return System.currentTimeMillis();
+                default:
+                    return null;
+            }
+        });
+        Map<Object, Object> streams = (Map<Object, Object>) read(ArbitraryDataStreamManager.getInstance(), "streams");
+        streams.put(key, stream);
+        restore.add(() -> streams.remove(key));
     }
 
     @Test
@@ -1994,8 +2142,8 @@ public class ArbitraryDataFileRequestOrderTests {
         for (int index : new int[] {CHUNK_COUNT - 1, 0}) {
             receive(batch, index, peer);
         }
-        requests.onChunkReceived(signature58, chunks58.get(CHUNK_COUNT - 1));
-        requests.onChunkReceived(signature58, chunks58.get(0));
+        requests.onChunkReceived(signature58, chunks58.get(CHUNK_COUNT - 1), peer);
+        requests.onChunkReceived(signature58, chunks58.get(0), peer);
         assertEquals(WINDOW, sendManager(peer).hashes.size());
         assertTrue((long) read(batch, "lastReceivedTime") >= now);
         for (int i = 0; i < 100 && sendManager(peer).hashes.size() < WINDOW + 4; i++) {
@@ -2005,7 +2153,7 @@ public class ArbitraryDataFileRequestOrderTests {
 
         // And the next one again
         receive(batch, 1, peer);
-        requests.onChunkReceived(signature58, chunks58.get(1));
+        requests.onChunkReceived(signature58, chunks58.get(1), peer);
         for (int i = 0; i < 100 && sendManager(peer).hashes.size() < WINDOW + 6; i++) {
             Thread.sleep(50L);
         }
@@ -2022,9 +2170,42 @@ public class ArbitraryDataFileRequestOrderTests {
 
         // Nothing happens after the shutdown, or without a batch
         stopSchedulers(requests);
-        requests.onChunkReceived(signature58, chunks58.get(2));
-        requests.onChunkReceived("other", chunks58.get(2));
+        requests.onChunkReceived(signature58, chunks58.get(2), peer);
+        requests.onChunkReceived("other", chunks58.get(2), peer);
         requests = stopped;
+    }
+
+    @Test
+    public void peersOfADownload() throws Exception {
+        ((ScheduledThreadPoolExecutor) read(requests, "batchScheduler")).getQueue().clear();  // No batch runs of its own
+        FakePeer first = addPeer("127.0.0.1");
+        FakePeer second = addPeer("127.0.0.2");
+        prepareNetwork(first, second);
+        saveMetadata(metadataBytes);
+        assertNull(requests.getDetailedPeersForSignature(signature58));
+        offer(first, chunks58.toArray(new String[0]));
+        offer(second, chunks58.get(0), chunks58.get(1));
+        assertEquals(List.of("node-127.0.0.1 " + CHUNK_COUNT + " 0", "node-127.0.0.2 2 0"), describePeers());
+
+        requests.onChunkReceived(signature58, chunks58.get(0), second);
+        requests.onChunkReceived(signature58, chunks58.get(0), first);  // Once more: doesn't count
+        requests.onChunkReceived(signature58, chunks58.get(1), second);
+        requests.onChunkReceived(signature58, chunks58.get(2), first);
+        // The second one has sent all it had, and is still listed
+        assertEquals(List.of("node-127.0.0.1 " + (CHUNK_COUNT - 3) + " 1", "node-127.0.0.2 0 2"), describePeers());
+
+        // But not when it is gone, until it comes back
+        NetworkData.getInstance().removeHandshakedPeer(second);
+        assertEquals(List.of("node-127.0.0.1 " + (CHUNK_COUNT - 3) + " 1"), describePeers());
+        NetworkData.getInstance().addHandshakedPeer(second);
+        assertEquals(2, describePeers().size());
+    }
+
+    private List<String> describePeers() {
+        return requests.getDetailedPeersForSignature(signature58).stream()
+                .map(details -> details.peer.getPeersNodeId() + " " + details.chunksAvailable + " " + details.chunksReceived)
+                .sorted()
+                .collect(Collectors.toList());
     }
 
     @Test
@@ -2142,7 +2323,7 @@ public class ArbitraryDataFileRequestOrderTests {
             files.clearSignatureCompleted(signature58);
             AtomicBoolean isCancelled = new AtomicBoolean(false);
             Step cancel = () -> {
-                assertEquals(hasBatch, batches().containsKey(signature58));
+                assertEquals(hasBatch, requests.isDownloading(signature58));
                 requests.cancelDownload(signature58);
                 isCancelled.set(true);
             };
@@ -2161,7 +2342,7 @@ public class ArbitraryDataFileRequestOrderTests {
                     .collect(Collectors.toList());
             requests.processFileHashes(NTP.getTime(), offers, files);
             assertTrue(isCancelled.get());
-            assertFalse(batches().containsKey(signature58));
+            assertFalse(requests.isDownloading(signature58));
             assertTrue(sendManager(peer).hashes.isEmpty());
         }
 
@@ -2192,11 +2373,11 @@ public class ArbitraryDataFileRequestOrderTests {
         whenReadFromRepository = () -> {
             Files.write(ArbitraryDataFile.getOutputFilePath(data58, signature, true), new byte[] {1});
             files.clearChunkReceived(data58, signature58);
-            requests.onChunkReceived(signature58, data58);
+            requests.onChunkReceived(signature58, data58, first);
             files.markSignatureCompleted(signature58);
         };
         offer(second, metadata58, data58);
-        assertTrue(batches().containsKey(signature58));
+        assertTrue(requests.isDownloading(signature58));
 
         // The first peer's answer is lost
         for (int i = 0; i < 4; i++) {

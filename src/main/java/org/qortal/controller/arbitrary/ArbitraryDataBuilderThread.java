@@ -98,19 +98,19 @@ public class ArbitraryDataBuilderThread implements Runnable {
                         continue;
                     }
 
-                    // Get status before build
-                    ArbitraryResourceStatus arbitraryResourceStatus = ArbitraryTransactionUtils.getStatus(queueItem.getService(), queueItem.getResourceId(), queueItem.getIdentifier(), false, true);
-                    if (arbitraryResourceStatus.getStatus() == NOT_PUBLISHED) {
-                        // No point in building a non-existent resource
-                        this.removeFromQueue(queueItem);
-                        continue;
-                    }
-
                     // Set the start timestamp, to prevent other threads from building it at the same time
                     queueItem.prepareForBuild();
                 }
 
                 try {
+                    // Get status before build. Not while the queue is locked: everyone who asks for a status needs the queue
+                    ArbitraryResourceStatus arbitraryResourceStatus = ArbitraryTransactionUtils.getStatus(queueItem.getService(), queueItem.getResourceId(), queueItem.getIdentifier(), false, true);
+                    if (arbitraryResourceStatus != null && arbitraryResourceStatus.getStatus() == NOT_PUBLISHED) {
+                        // No point in building a non-existent resource. But it may be published and queued again by now
+                        buildManager.arbitraryDataBuildQueue.remove(queueItem.getUniqueKey(), queueItem);
+                        continue;
+                    }
+
                     // Perform the build
  
                     queueItem.build();

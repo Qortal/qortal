@@ -1235,7 +1235,7 @@ public class ArbitraryDataFileManager extends Thread {
             // Clear in-flight/tried state and notify request thread to remove chunk from batch pending (enables retry on timeout)
             String signature58 = Base58.encode(signature);
             clearChunkReceived(hash58, signature58);
-            ArbitraryDataFileRequestThread.getInstance().onChunkReceived(signature58, hash58);
+            ArbitraryDataFileRequestThread.getInstance().onChunkReceived(signature58, hash58, peer);
         } catch (DataException de) {
             LOGGER.error("FAILED to write hash chunk to disk!");
             ArbitraryDataFileRequestThread.getInstance().onChunkUnsaved(Base58.encode(signature), hash58);

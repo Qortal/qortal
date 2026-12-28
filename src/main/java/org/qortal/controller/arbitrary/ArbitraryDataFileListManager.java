@@ -358,7 +358,7 @@ public class ArbitraryDataFileListManager {
      *
      * @return the id of the request, or null if it wasn't sent
      */
-    private Integer broadcastFileListRequest(ArbitraryTransactionData arbitraryTransactionData) {
+    Integer broadcastFileListRequest(ArbitraryTransactionData arbitraryTransactionData) {
         String signature58 = Base58.encode(arbitraryTransactionData.getSignature());
 
         Long now = NTP.getTime();

@@ -353,20 +353,40 @@ public class ArbitraryDataChunkRequestTracker {
 
     /** How many more chunks of this resource the peer may be asked for now. */
     public synchronized int getRoom(String signature58, String peerAddress) {
-        return getRooms(signature58, Collections.singleton(peerAddress)).get(peerAddress);
+        return getRooms(signature58, Collections.singleton(peerAddress), Integer.MAX_VALUE).get(peerAddress);
     }
 
-    /** The same for each of these peers. */
-    public synchronized Map<String, Integer> getRooms(String signature58, Collection<String> peerAddresses) {
+    /**
+     * The same for each of these peers.
+     *
+     * @param maxRequests a peer may have so many open requests for this resource, if its window isn't smaller
+     */
+    public synchronized Map<String, Integer> getRooms(String signature58, Collection<String> peerAddresses, int maxRequests) {
         Map<String, Integer> rooms = new HashMap<>();
         for (String peerAddress : peerAddresses) {
             PeerWindow window = getWindow(signature58, peerAddress);
-            rooms.put(peerAddress, window != null ? window.size : INITIAL_WINDOW);
+            rooms.put(peerAddress, Math.min(window != null ? window.size : INITIAL_WINDOW, maxRequests));
         }
         allRequests()
                 .filter(request -> request.signature58.equals(signature58))
                 .forEach(request -> rooms.computeIfPresent(request.peerAddress, (k, room) -> Math.max(0, room - 1)));
         return rooms;
+    }
+
+    /**
+     * A player waits for this resource: these peers may be asked for more chunks at first, so that one that takes seconds
+     * for each answer sends what the player needs in fewer rounds. What a peer has left to send of others counts, as some
+     * peers drop what is too much (see LARGE_WINDOW). Once a peer sent a chunk, its window changes as always.
+     */
+    public synchronized void startQuickly(String signature58, Collection<String> peerAddresses) {
+        Map<String, Integer> othersByPeer = this.countRequestsForOthers(signature58);
+        Map<String, PeerWindow> windows = windowsBySignature.computeIfAbsent(signature58, k -> new HashMap<>());
+        for (String peerAddress : peerAddresses) {
+            PeerWindow window = windows.computeIfAbsent(peerAddress, k -> new PeerWindow());
+            if (window.quickestAnswer == Long.MAX_VALUE && window.silentUntil == 0L) {
+                window.size = Math.max(window.size, LARGE_WINDOW - othersByPeer.getOrDefault(peerAddress, 0));
+            }
+        }
     }
 
     /** The addresses of the peers that have more than a few chunks of other resources left to send. */

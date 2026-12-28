@@ -451,6 +451,12 @@ let res = await qortalRequest({
 });
 ```
 
+A file of the service VIDEO or AUDIO can be played before all of it is downloaded, if the node has `qdnStreamingEnabled` set to `true` in its settings (it is `false` by default):
+- Start the download with a request to `/arbitrary/{service}/{name}/{identifier}?async=true`, not with `build: true`. Ignore the answer: it is an error (404) until the file is ready.
+- Once `status` is `READY` or `streamable` is `true`, load `/arbitrary/{service}/{name}/{identifier}`, without `async`, in a `<video>` or `<audio>` element. Don't change its `src` after that.
+- `streamable` is `false` or missing if the file can't be played yet, or isn't streamed at all. Then wait for `READY`.
+- While `streamable` is `false`, `localStartChunkCount` is how many of the chunks that a player needs to start are there already, and `totalStartChunkCount` about how many it needs. Both are missing until that is known.
+
 ### Get QDN resource properties
 ```
 let res = await qortalRequest({

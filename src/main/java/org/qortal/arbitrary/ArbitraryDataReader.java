@@ -10,6 +10,7 @@ import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.SimpleFileVisitor;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.security.InvalidAlgorithmParameterException;
 import java.security.InvalidKeyException;
@@ -137,6 +138,11 @@ public class ArbitraryDataReader {
 
     public boolean isBuilding() {
         return ArbitraryDataBuildManager.getInstance().isInBuildQueue(this.createQueueItem());
+    }
+
+    /** Whether a thread is loading this resource right now, from the build queue or not. */
+    public boolean isLoading() {
+        return ArbitraryDataReader.inProgress.containsKey(this.createArbitraryDataResource().getUniqueKey());
     }
 
     private ArbitraryDataBuildQueueItem createQueueItem() {
@@ -709,8 +715,14 @@ public class ArbitraryDataReader {
             }
             // Ensure destination directory doesn't exist
             FileUtils.deleteDirectory(dest);
-            // Move files to destination
-            FilesystemUtils.copyAndReplaceDirectory(source.toString(), dest.toString());
+            // Move files to destination in one step, as the resource looks ready as soon as the first one is there
+            if (!this.renameFilePathToFinalDestination()) {
+                // Copy them next to the destination first, so that only a rename is left
+                File copy = new File(this.workingPath.toString(), "copy");
+                FileUtils.deleteDirectory(copy);
+                FileUtils.copyDirectory(source, copy);
+                FileUtils.moveDirectory(copy, dest);
+            }
 
             try {
                 // Delete existing
@@ -734,6 +746,22 @@ public class ArbitraryDataReader {
 
             // Finally, update filePath to point to uncompressedPath
             this.filePath = this.uncompressedPath;
+        }
+    }
+
+    private boolean renameFilePathToFinalDestination() {
+        // Only move our own files
+        if (!FilesystemUtils.pathInsideDataOrTempPath(this.filePath)) {
+            return false;
+        }
+
+        try {
+            Files.move(this.filePath, this.uncompressedPath, StandardCopyOption.ATOMIC_MOVE);
+            return true;
+        } catch (IOException e) {
+            // For example because they are on different file systems
+            LOGGER.debug("Unable to rename directory, so copying it instead: {}", e.getMessage());
+            return false;
         }
     }
 
