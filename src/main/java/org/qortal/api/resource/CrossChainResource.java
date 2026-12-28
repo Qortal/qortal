@@ -1,5 +1,6 @@
 package org.qortal.api.resource;
 
+import org.qortal.crosschain.TradeBacking;
 import com.google.common.primitives.Longs;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
@@ -125,7 +126,7 @@ public class CrossChainResource {
 
 				for (ATData atData : atsData) {
 					CrossChainTradeData crossChainTradeData = acct.populateTradeData(repository, atData);
-					if (crossChainTradeData.mode == AcctMode.OFFERING) {
+					if (TradeBacking.usable(atData, crossChainTradeData, AcctMode.OFFERING)) {
 						crossChainTrades.add(crossChainTradeData);
 					}
 				}
@@ -194,7 +195,7 @@ public class CrossChainResource {
 
 				for (ATData atData : atsData) {
 					CrossChainTradeData crossChainTradeData = acct.populateTradeData(repository, atData);
-					if (crossChainTradeData.mode == AcctMode.OFFERING) {
+					if (TradeBacking.usable(atData, crossChainTradeData, AcctMode.OFFERING)) {
 						crossChainTrades.add(crossChainTradeData);
 					}
 				}
@@ -212,6 +213,29 @@ public class CrossChainResource {
 			crossChainTrades.stream().forEach(CrossChainResource::decorateTradeDataWithPresence);
 
 			return crossChainTrades;
+		} catch (DataException e) {
+			throw ApiExceptionFactory.INSTANCE.createException(request, ApiError.REPOSITORY_ISSUE, e);
+		}
+	}
+
+	@GET
+	@Path("/tradeoffers/unsafe")
+	@SecurityRequirement(name = "apiKey")
+	@Operation(summary = "Audit active ACCTs with insufficient backing or inconsistent execution state")
+	public List<CrossChainTradeData> unsafeOffers(@HeaderParam(Security.API_KEY_HEADER) String apiKey) {
+		Security.checkApiCallAllowed(request);
+		try (final Repository repository = RepositoryManager.getRepository()) {
+			List<CrossChainTradeData> issues = new ArrayList<>();
+			for (ATData at : repository.getATRepository().getAllATsByFunctionality(SupportedBlockchain.getAcctMap().keySet(), true)) {
+				ACCT acct = SupportedBlockchain.getAcctByCodeHash(at.getCodeHash());
+				CrossChainTradeData trade = acct.populateTradeData(repository, at);
+				if (trade != null && !TradeBacking.usable(at, trade, trade.mode)) {
+					trade.atFinished = at.getIsFinished();
+					trade.backingValid = false;
+					issues.add(trade);
+				}
+			}
+			return issues;
 		} catch (DataException e) {
 			throw ApiExceptionFactory.INSTANCE.createException(request, ApiError.REPOSITORY_ISSUE, e);
 		}
@@ -244,6 +268,9 @@ public class CrossChainResource {
 
 			CrossChainTradeData crossChainTradeData = acct.populateTradeData(repository, atData);
 
+			crossChainTradeData.atFinished = atData.getIsFinished();
+			if (crossChainTradeData.mode == AcctMode.OFFERING || crossChainTradeData.mode == AcctMode.TRADING)
+				crossChainTradeData.backingValid = TradeBacking.usable(atData, crossChainTradeData, crossChainTradeData.mode);
 			decorateTradeDataWithPresence(crossChainTradeData);
 
 			return crossChainTradeData;

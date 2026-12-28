@@ -571,15 +571,6 @@ public class Controller extends Thread {
 			return; // Not System.exit() so that GUI can display error
 		}
 
-		//LOGGER.info("Starting Reticulum");
-		//try {
-		//	RNSNetwork rns = RNSNetwork.getInstance();
-		//	rns.start();
-		//	LOGGER.debug("Reticulum instance: {}", rns.toString());
-		//} catch (IOException | DataException e) {
-		//	LOGGER.error("Unable to start Reticulum", e);
-		//}
-
 		Runtime.getRuntime().addShutdownHook(new Thread() {
 			@Override
 			public void run() {
@@ -590,9 +581,6 @@ public class Controller extends Thread {
 
 		LOGGER.info("Starting synchronizer");
 		Synchronizer.getInstance().start();
-
-		//LOGGER.info("Starting synchronizer over Reticulum");
-		//RNSSynchronizer.getInstance().start();
 
 		LOGGER.info("Starting block minter");
 		blockMinter = new BlockMinter();
@@ -815,7 +803,7 @@ public class Controller extends Thread {
                     }
 
 					InetSocketAddress finalResolvedAddress = resolvedAddress;
-					Peer targetPeer = seeds.stream().filter(peer -> finalResolvedAddress.equals(peer.getResolvedAddress())).findFirst().orElse(null);
+					Peer targetPeer = seeds.stream().filter(peer -> peer.getResolvedAddress().equals(finalResolvedAddress)).findFirst().orElse(null);
 					Synchronizer.SynchronizationResult syncResult;
 
 					try {
@@ -1036,7 +1024,7 @@ public class Controller extends Thread {
 			String exportPath = Settings.getInstance().getExportPath();
 			try {
 				Path importPath = Paths.get(exportPath, "TradeBotStates.json");
-				repository.importDataFromFile(importPath.toString());
+				repository.reconcileDataFromFile(importPath.toString());
 			} catch (FileNotFoundException e) {
 				// Do nothing, as the files will only exist in certain cases
 			}
@@ -1076,46 +1064,22 @@ public class Controller extends Thread {
 		return peerChainTipData == null || peerChainTipData.getTimestamp() == null || peerChainTipData.getTimestamp() < minLatestBlockTimestamp;
 	};
 
-	//public static final Predicate<RNSPeer> hasNoRecentBlock2 = peer -> {
-	//	final Long minLatestBlockTimestamp = getMinimumLatestBlockTimestamp();
-	//	final BlockSummaryData peerChainTipData = peer.getChainTipData();
-	//	return peerChainTipData == null || peerChainTipData.getTimestamp() == null || peerChainTipData.getTimestamp() < minLatestBlockTimestamp;
-	//};
-
 	public static final Predicate<Peer> hasNoOrSameBlock = peer -> {
 		final BlockData latestBlockData = getInstance().getChainTip();
 		final BlockSummaryData peerChainTipData = peer.getChainTipData();
 		return peerChainTipData == null || peerChainTipData.getSignature() == null || Arrays.equals(latestBlockData.getSignature(), peerChainTipData.getSignature());
 	};
 
-	//public static final Predicate<RNSPeer> hasNoOrSameBlock2 = peer -> {
-	//	final BlockData latestBlockData = getInstance().getChainTip();
-	//	final BlockSummaryData peerChainTipData = peer.getChainTipData();
-	//	return peerChainTipData == null || peerChainTipData.getSignature() == null || Arrays.equals(latestBlockData.getSignature(), peerChainTipData.getSignature());
-	//};
-
 	public static final Predicate<Peer> hasOnlyGenesisBlock = peer -> {
 		final BlockSummaryData peerChainTipData = peer.getChainTipData();
 		return peerChainTipData == null || peerChainTipData.getHeight() == 1;
 	};
-
-	//public static final Predicate<RNSPeer> hasOnlyGenesisBlock2 = peer -> {
-	//	final BlockSummaryData peerChainTipData = peer.getChainTipData();
-	//	return peerChainTipData == null || peerChainTipData.getHeight() == 1;
-	//};
-
 
 	public static final Predicate<Peer> hasInferiorChainTip = peer -> {
 		final BlockSummaryData peerChainTipData = peer.getChainTipData();
 		final List<ByteArray> inferiorChainTips = Synchronizer.getInstance().inferiorChainSignatures;
 		return peerChainTipData == null || peerChainTipData.getSignature() == null || inferiorChainTips.contains(ByteArray.wrap(peerChainTipData.getSignature()));
 	};
-
-	//public static final Predicate<RNSPeer> hasInferiorChainTip2 = peer -> {
-	//	final BlockSummaryData peerChainTipData = peer.getChainTipData();
-	//	final List<ByteArray> inferiorChainTips = Synchronizer.getInstance().inferiorChainSignatures;
-	//	return peerChainTipData == null || peerChainTipData.getSignature() == null || inferiorChainTips.contains(ByteArray.wrap(peerChainTipData.getSignature()));
-	//};
 
 	public static final Predicate<Peer> hasOldVersion = peer -> {
 		final String minPeerVersion = Settings.getInstance().getMinPeerVersion();
@@ -1133,18 +1097,6 @@ public class Controller extends Thread {
 			return true;
 		}
 	};
-
-	//public static final Predicate<RNSPeer> hasInvalidSigner2 = peer -> {
-	//	final BlockSummaryData peerChainTipData = peer.getChainTipData();
-	//	if (peerChainTipData == null)
-	//		return true;
-  //
-	//	try (Repository repository = RepositoryManager.getRepository()) {
-	//		return Account.getRewardShareEffectiveMintingLevel(repository, peerChainTipData.getMinterPublicKey()) == 0;
-	//	} catch (DataException e) {
-	//		return true;
-	//	}
-	//};
 
 	public static final Predicate<Peer> wasRecentlyTooDivergent = peer -> {
 		Long now = NTP.getTime();
@@ -1667,7 +1619,7 @@ public class Controller extends Thread {
 
 		if (this.notifyGroupMembershipChange) {
 			this.notifyGroupMembershipChange = false;
-			ChatNotifier.getInstance().onGroupMembershipChange();
+			ChatTransactionDelegate.getInstance().refreshGroupsAndNotify();
 		}
 	}
 

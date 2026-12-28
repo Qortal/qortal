@@ -11,6 +11,8 @@ import java.io.File;
 import java.io.FileWriter;
 import java.io.IOException;
 import java.lang.management.ManagementFactory;
+import java.lang.management.LockInfo;
+import java.lang.management.MonitorInfo;
 import java.lang.management.ThreadInfo;
 import java.lang.management.ThreadMXBean;
 import java.text.SimpleDateFormat;
@@ -153,7 +155,7 @@ public class ThreadDumpScheduler {
                     writer.write(String.valueOf(percentage));
                     writer.write( "% CPU Usage Time Relative To Total Time" );
                     writer.newLine();
-                    writer.write(threadInfo.toString());
+                    writer.write(formatThreadInfo(threadInfo));
                     writer.newLine();
                     writer.newLine();
                 }
@@ -205,7 +207,7 @@ public class ThreadDumpScheduler {
                     // NOT threadInfo.toString(): that truncates the stack at 8 frames, which hides
                     // the frame we actually need when diagnosing a shutdown hang (the deep
                     // Network.shutdown()/repository call). Write the FULL stack + held locks.
-                    writer.write(formatThreadInfoFull(threadInfo));
+                    writer.write(formatThreadInfo(threadInfo));
                     writer.newLine();
                 }
             }
@@ -216,52 +218,54 @@ public class ThreadDumpScheduler {
         }
     }
 
-    /**
-     * Renders a ThreadInfo with its FULL stack trace and held locks, unlike {@link ThreadInfo#toString()}
-     * which caps the stack at 8 frames. Mirrors that format otherwise so existing dump tooling still parses.
-     */
-    private static String formatThreadInfoFull(ThreadInfo ti) {
-        StringBuilder sb = new StringBuilder();
-        sb.append('"').append(ti.getThreadName()).append('"');
-        if (ti.isDaemon()) {
-            sb.append(" daemon");
+    /** ThreadInfo.toString() stops after eight frames, hiding the callers involved in a stall. */
+    static String formatThreadInfo(ThreadInfo threadInfo) {
+        StringBuilder dump = new StringBuilder(2048);
+        dump.append('"').append(threadInfo.getThreadName()).append("\" Id=")
+                .append(threadInfo.getThreadId()).append(' ').append(threadInfo.getThreadState());
+        if (threadInfo.getLockInfo() != null) {
+            dump.append(" on ").append(threadInfo.getLockInfo());
         }
-        sb.append(" prio=").append(ti.getPriority());
-        sb.append(" Id=").append(ti.getThreadId());
-        sb.append(' ').append(ti.getThreadState());
-        if (ti.getLockName() != null) {
-            sb.append(" on ").append(ti.getLockName());
+        if (threadInfo.getLockOwnerName() != null) {
+            dump.append(" owned by \"").append(threadInfo.getLockOwnerName())
+                    .append("\" Id=").append(threadInfo.getLockOwnerId());
         }
-        if (ti.getLockOwnerName() != null) {
-            sb.append(" owned by \"").append(ti.getLockOwnerName()).append("\" Id=").append(ti.getLockOwnerId());
-        }
-        if (ti.isSuspended()) {
-            sb.append(" (suspended)");
-        }
-        if (ti.isInNative()) {
-            sb.append(" (in native)");
-        }
-        sb.append('\n');
+        if (threadInfo.isSuspended()) dump.append(" (suspended)");
+        if (threadInfo.isInNative()) dump.append(" (in native)");
+        dump.append('\n');
 
-        StackTraceElement[] stack = ti.getStackTrace();
-        java.lang.management.MonitorInfo[] monitors = ti.getLockedMonitors();
-        for (int i = 0; i < stack.length; i++) {
-            sb.append("\tat ").append(stack[i]).append('\n');
-            for (java.lang.management.MonitorInfo mi : monitors) {
-                if (mi.getLockedStackDepth() == i) {
-                    sb.append("\t-  locked ").append(mi).append('\n');
+        StackTraceElement[] stack = threadInfo.getStackTrace();
+        MonitorInfo[] monitors = threadInfo.getLockedMonitors();
+        for (int i = 0; i < stack.length; ++i) {
+            dump.append("\tat ").append(stack[i]).append('\n');
+            if (i == 0 && threadInfo.getLockInfo() != null) {
+                switch (threadInfo.getThreadState()) {
+                    case BLOCKED:
+                        dump.append("\t-  blocked on ").append(threadInfo.getLockInfo()).append('\n');
+                        break;
+                    case WAITING:
+                    case TIMED_WAITING:
+                        dump.append("\t-  waiting on ").append(threadInfo.getLockInfo()).append('\n');
+                        break;
+                    default:
+                        break;
+                }
+            }
+            for (MonitorInfo monitor : monitors) {
+                if (monitor.getLockedStackDepth() == i) {
+                    dump.append("\t-  locked ").append(monitor).append('\n');
                 }
             }
         }
 
-        java.lang.management.LockInfo[] synchronizers = ti.getLockedSynchronizers();
+        LockInfo[] synchronizers = threadInfo.getLockedSynchronizers();
         if (synchronizers.length > 0) {
-            sb.append("\n\tNumber of locked synchronizers = ").append(synchronizers.length).append('\n');
-            for (java.lang.management.LockInfo li : synchronizers) {
-                sb.append("\t- ").append(li).append('\n');
+            dump.append("\n\tNumber of locked synchronizers = ").append(synchronizers.length).append('\n');
+            for (LockInfo synchronizer : synchronizers) {
+                dump.append("\t- ").append(synchronizer).append('\n');
             }
         }
-        return sb.toString();
+        return dump.toString();
     }
 
     public void shutdown() {
