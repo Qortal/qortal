@@ -36,8 +36,10 @@ import java.nio.channels.SeekableByteChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -50,6 +52,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
@@ -521,6 +525,439 @@ public class ArbitraryDataStreamTests extends StreamingCommon {
     }
 
     @Test
+    public void testStoredVideoStartsEarly() throws Exception {
+        content = PublishedVideo.createMp4(3_000_000, 600_000, true);
+        PublishedVideo video = PublishedVideo.publishStored("alice", "alice", "front", content);
+        ArbitraryDataStream stream = manager.getOrStart(Service.VIDEO, "alice", "front");
+        video.putBackMetadata();
+        video.putBack(video.getChunkCount() - 1);
+        for (int i = 0; i < 3; i++) {
+            video.putBack(i);
+            assertFalse(stream.canStart());
+        }
+        video.putBack(3); // The index, and 1 MiB behind it
+        assertTrue(stream.canStart());
+        assertEquals(PublishedVideo.FILENAME, stream.getFilename());
+        assertEquals(content.length, stream.getSize());
+        int available = (int) stream.awaitBytes(0, 0, waitingRequests);
+        assertTrue(available > 2_000_000 && available < content.length);
+        try (SeekableByteChannel channel = stream.open()) {
+            assertSameBytes(Arrays.copyOf(content, available), read(channel, 0, available));
+        }
+
+        video.putBackAll();
+        assertSameBytes(content, readAll(stream, waitingRequests));
+        // With the checksums of all
+        assertSameBytes(content, Files.readAllBytes(manager.takeOutput(video.transactionData.getSignature()).resolve(PublishedVideo.FILENAME)));
+    }
+
+    @Test
+    public void testStoredVideoWithIndexAtTheEnd() throws Exception {
+        int indexStart = 6_000_000 - 1_500_000;
+        content = PublishedVideo.createMp4WithIndexAtEnd(6_000_000, 1_500_000);
+        PublishedVideo video = PublishedVideo.publishStored("alice", "alice", "end", content);
+        int last = video.getChunkCount() - 1;
+        ArbitraryDataStream stream = manager.getOrStart(Service.VIDEO, "alice", "end");
+        video.putBackMetadata();
+        video.putBack(last);
+        video.putBack(0);
+        assertEquals("Exactly those that have it", 4, stream.getWantedEndChunkCount());
+        video.putBack(1);
+        video.putBack(2);
+        for (int i = 1; i < 4; i++) {
+            assertFalse(stream.canStart());
+            assertEquals(4, stream.getWantedEndChunkCount());
+            assertArrayEquals(new int[] {3 + i, 3 + 4}, stream.getStartChunkCounts());
+            video.putBack(last - i);
+        }
+        assertTrue(stream.canStart());
+        assertEquals(0, stream.getWantedEndChunkCount());
+
+        assertEquals(1_500_000, stream.awaitBytes(indexStart, 0, waitingRequests));
+        assertEquals("Not there yet", 0, stream.awaitBytes(2_000_000, 0, waitingRequests));
+        try (SeekableByteChannel channel = stream.open()) {
+            assertSameBytes(Arrays.copyOfRange(content, indexStart, content.length), read(channel, indexStart, 1_500_000));
+        }
+
+        video.putBackAll();
+        assertSameBytes(content, readAll(stream, waitingRequests));
+        assertSameBytes(content, Files.readAllBytes(manager.takeOutput(video.transactionData.getSignature()).resolve(PublishedVideo.FILENAME)));
+    }
+
+    /** 12 chunks in the zip as they are, of which only the first and the last one are there. */
+    private PublishedVideo publishForJumps() throws Exception {
+        content = PublishedVideo.createMp4(6_000_000, 1000, true);
+        PublishedVideo video = PublishedVideo.publishStored("alice", "alice", "clip", content);
+        assertEquals(12, video.getChunkCount());
+        video.putBackMetadata();
+        video.putBack(0);
+        video.putBack(11);
+        return video;
+    }
+
+    /** The position of the first byte that is in this chunk. */
+    private static int getChunkStart(int chunk) {
+        // Before it are the IV, the entry of the folder, and the header of the video
+        return chunk * ArbitraryDataFile.CHUNK_SIZE - 16 - 53 - 30 - ("data/" + PublishedVideo.FILENAME).length();
+    }
+
+    private void assertReads(ArbitraryDataStream stream, int start, int end) throws Exception {
+        assertEquals(end - start, stream.awaitBytes(start, 5000, waitingRequests));
+        try (SeekableByteChannel channel = stream.open()) {
+            assertSameBytes(Arrays.copyOfRange(content, start, end), read(channel, start, end - start));
+        }
+    }
+
+    @Test
+    public void testJumpNeedsOnlyTheChunksThere() throws Exception {
+        PublishedVideo video = publishForJumps();
+        ArbitraryDataStream stream = manager.getOrStart(Service.VIDEO, "alice", "clip");
+        assertTrue(stream.awaitOpen(5000, 5000, waitingRequests));
+        int position = getChunkStart(6) + 100_000;
+        assertEquals(0, stream.awaitBytes(position, 200, waitingRequests));
+        video.putBack(6);
+        assertReads(stream, position, getChunkStart(7));
+
+        // Goes on over the border when the next one comes
+        Future<Long> request = executor.submit(() -> stream.awaitBytes(getChunkStart(7), 10_000, waitingRequests));
+        awaitWaiting(waitingRequests, 1);
+        Thread.sleep(300);
+        assertFalse(request.isDone());
+        video.putBack(7);
+        assertEquals(ArbitraryDataFile.CHUNK_SIZE, (long) request.get(5, TimeUnit.SECONDS));
+        assertReads(stream, getChunkStart(7), getChunkStart(8));
+
+        // The rest is as before
+        assertReads(stream, 0, getChunkStart(1));
+        for (int missing : new int[] {getChunkStart(1), getChunkStart(6) - 1, getChunkStart(6), getChunkStart(6) + 15, getChunkStart(8)}) {
+            assertEquals(0, stream.awaitBytes(missing, 150, waitingRequests));
+        }
+        assertReads(stream, content.length - 1, content.length);
+        assertEquals("Not decoded in its turn yet", getChunkStart(1), stream.awaitBytes(0, 0, waitingRequests));
+        assertFalse(stream.canStart());
+
+        // Back to the start, up to the chunks that were decoded already
+        video.putBack(1);
+        assertReads(stream, getChunkStart(1), getChunkStart(2));
+        for (int i = 2; i < 11; i++) {
+            video.putBack(i);
+        }
+        assertReads(stream, getChunkStart(5), getChunkStart(6));
+        assertSameBytes(content, readAll(stream, waitingRequests));
+        // With the checksums of all
+        assertSameBytes(content, Files.readAllBytes(manager.takeOutput(video.transactionData.getSignature()).resolve(PublishedVideo.FILENAME)));
+    }
+
+    @Test
+    public void testAllIsCheckedAfterAJump() throws Exception {
+        PublishedVideo video = publishForJumps();
+        ArbitraryDataStream stream = manager.getOrStart(Service.VIDEO, "alice", "clip");
+        // As if the metadata belonged to other data
+        FieldUtils.writeField(FieldUtils.readField(stream, "transactionData", true), "data", new byte[32], true);
+        video.putBackAll();
+        for (int i = 11; i > 0; i--) {
+            assertReads(stream, getChunkStart(i), i == 11 ? content.length : getChunkStart(i + 1));
+        }
+        assertEquals("All but the start was read, and nothing is wrong with that", State.RUNNING, stream.getState());
+        assertNull(manager.takeOutput(video.transactionData.getSignature()));
+        assertEquals(State.ENDED, stream.getState());
+    }
+
+    @Test
+    public void testDamagedChunkIsNotReadAfterAJump() throws Exception {
+        PublishedVideo video = publishForJumps();
+        ArbitraryDataStream stream = manager.getOrStart(Service.VIDEO, "alice", "clip");
+        assertTrue(stream.awaitOpen(5000, 5000, waitingRequests));
+        video.putBack(6);
+        byte[] damaged = Files.readAllBytes(video.getChunkPath(6));
+        damaged[400_000] ^= 1;
+        Files.write(video.getChunkPath(6), damaged);
+        int position = getChunkStart(6) + 1000;
+        assertEquals(0, stream.awaitBytes(position, 300, waitingRequests));
+        assertTrue("Maybe it is still being written", Files.exists(video.getChunkPath(6)));
+
+        Files.setLastModifiedTime(video.getChunkPath(6), FileTime.fromMillis(System.currentTimeMillis() - 6000));
+        assertEquals(0, stream.awaitBytes(position, 300, waitingRequests));
+        assertFalse("It has to be requested again", Files.exists(video.getChunkPath(6)));
+        assertTrue("Alone", Files.exists(video.getChunkPath(0)) && Files.exists(video.getChunkPath(11)));
+        assertEquals(State.RUNNING, stream.getState());
+
+        video.putBack(6);
+        assertReads(stream, position, getChunkStart(7));
+    }
+
+    @Test
+    public void testBuildStartsAfterAJump() throws Exception {
+        PublishedVideo video = publishForJumps();
+        ArbitraryDataStream stream = manager.getOrStart(Service.VIDEO, "alice", "clip");
+        assertTrue(stream.awaitOpen(5000, 5000, waitingRequests));
+        for (int i = 6; i < 11; i++) {
+            video.putBack(i);
+        }
+        for (int i = 6; i < 11; i++) {
+            assertReads(stream, getChunkStart(i) + 16, getChunkStart(i + 1));
+        }
+        assertReads(stream, getChunkStart(11), content.length);
+        manager.cleanup(System.currentTimeMillis());
+        assertFalse("Not complete yet", createReader("clip").isBuilding());
+
+        // The player has all it wants. The rest comes later, and nobody asks for it
+        for (int i = 1; i < 6; i++) {
+            video.putBack(i);
+        }
+        manager.cleanup(System.currentTimeMillis());
+        assertTrue(createReader("clip").isBuilding());
+    }
+
+    @Test
+    public void testLookingAtAPartBuildsNothing() throws Exception {
+        content = PublishedVideo.createMp4(6_000_000, 100_000, false);
+        testNothingIsBuiltAfterReading("index", content.length - 128 * 1024);
+        testNothingIsBuiltAfterReading("middle", getChunkStart(6) + 1000);
+        content = PublishedVideo.createMp4(6_000_000, 100_000, true);
+        testNothingIsBuiltAfterReading("tags", content.length - 128);
+    }
+
+    private void testNothingIsBuiltAfterReading(String identifier, int position) throws Exception {
+        PublishedVideo video = PublishedVideo.publishStored("alice", "alice", identifier, content);
+        video.putBackAll();
+        Files.delete(video.getChunkPath(8));
+        ArbitraryDataStream stream = manager.getOrStart(Service.VIDEO, "alice", identifier);
+        assertTrue(stream.awaitOpen(5000, 5000, waitingRequests));
+        assertTrue(stream.awaitBytes(position, 5000, waitingRequests) > 0);
+
+        // Then the player is closed
+        video.putBack(8);
+        manager.cleanup(System.currentTimeMillis());
+        assertFalse("Nobody wants the rest: " + identifier, createReader(identifier).isBuilding());
+        assertEquals("Nothing is decoded for it", getChunkStart(1), stream.awaitBytes(0, 0, waitingRequests));
+    }
+
+    @Test
+    public void testCleanupDoesNotWaitForARequest() throws Exception {
+        PublishedVideo video = publishForJumps();
+        video.putBackAll();
+        Files.delete(video.getChunkPath(3));
+        ArbitraryDataStream stream = manager.getOrStart(Service.VIDEO, "alice", "clip");
+        assertTrue(stream.awaitOpen(5000, 5000, waitingRequests));
+        assertReads(stream, getChunkStart(10) + 1000, getChunkStart(11));
+        assertReads(stream, getChunkStart(11), content.length);
+        video.putBack(3);
+
+        // It runs on the Controller's thread, and a request may need long on a slow disk
+        Lock lock = (Lock) FieldUtils.readField(stream, "lock", true);
+        lock.lock();
+        try {
+            executor.submit(() -> manager.cleanup(System.currentTimeMillis())).get(5, TimeUnit.SECONDS);
+            assertFalse(createReader("clip").isBuilding());
+        } finally {
+            lock.unlock();
+        }
+        manager.cleanup(System.currentTimeMillis());
+        assertTrue("The next one looks again", createReader("clip").isBuilding());
+    }
+
+    @Test
+    public void testJumpWaitsOnlyForItsOwnChunk() throws Exception {
+        PublishedVideo video = publishForJumps();
+        video.putBackAll();
+        Files.delete(video.getChunkPath(8));
+        ArbitraryDataStream stream = manager.getOrStart(Service.VIDEO, "alice", "clip");
+        assertTrue(stream.awaitOpen(5000, 5000, waitingRequests));
+        assertFalse(stream.isAwaited());
+
+        // What is there before it may be a lot. Until that was decoded, nobody would know that a player waits
+        Future<Long> request = executor.submit(() -> stream.awaitBytes(getChunkStart(8) + 1000, 10_000, waitingRequests));
+        awaitWaiting(waitingRequests, 1);
+        assertTrue(stream.isAwaited());
+        assertEquals("Decoded what it doesn't need", getChunkStart(1), stream.awaitBytes(0, 0, waitingRequests));
+        video.putBack(8);
+        assertEquals(ArbitraryDataFile.CHUNK_SIZE - 1000, (long) request.get(5, TimeUnit.SECONDS));
+
+        // Whoever reads on from the start, needs it
+        assertSameBytes(content, readAll(stream, waitingRequests));
+    }
+
+    @Test
+    public void testJumpInADeflatedVideoWaits() throws Exception {
+        content = PublishedVideo.createMp4(6_000_000, 1000, true);
+        PublishedVideo video = PublishedVideo.publish("alice", "alice", "clip", content);
+        video.putBackAll();
+        Files.delete(video.getChunkPath(3));
+        ArbitraryDataStream stream = manager.getOrStart(Service.VIDEO, "alice", "clip");
+        assertEquals(0, stream.awaitBytes(getChunkStart(6) + 1000, 300, waitingRequests));
+        assertEquals(List.of(), stream.getReadChunks());
+        video.putBack(3);
+        assertTrue(stream.awaitBytes(getChunkStart(6) + 1000, 5000, waitingRequests) > 0);
+        assertTrue("From the start", stream.awaitBytes(0, 0, waitingRequests) > getChunkStart(6) + 1000);
+    }
+
+    @Test
+    public void testWhereRequestsRead() throws Exception {
+        PublishedVideo video = publishForJumps();
+        ArbitraryDataStream stream = manager.getOrStart(Service.VIDEO, "alice", "clip");
+        assertEquals(List.of(), stream.getReadChunks());
+        assertTrue(stream.awaitOpen(5000, 5000, waitingRequests));
+
+        // Nobody jumps
+        assertEquals(0, stream.awaitBytes(getChunkStart(1), 0, waitingRequests));
+        assertEquals(List.of(), stream.getReadChunks());
+        assertEquals(0, stream.awaitBytes(getChunkStart(1) + 1000, 0, waitingRequests));
+        assertEquals("The next one", List.of(), stream.getReadChunks());
+
+        // A request is over before the same thread answers another one
+        for (int chunk = 2; chunk < 11; chunk++) {
+            assertEquals(0, stream.awaitBytes(getChunkStart(chunk) + 1000, 0, waitingRequests));
+            assertEquals(List.of(chunk), stream.getReadChunks());
+        }
+        // Only with the end of the one before it, the start of a chunk can be decrypted
+        assertEquals(0, stream.awaitBytes(getChunkStart(6), 0, waitingRequests));
+        assertEquals(List.of(5), stream.getReadChunks());
+        video.putBack(5);
+        assertEquals(List.of(6), stream.getReadChunks());
+        assertEquals(List.of(6), manager.getReadChunks(video.signature58));
+        assertEquals(List.of(), manager.getReadChunks("another"));
+
+        // It moves on with what is there
+        video.putBack(6);
+        assertReads(stream, getChunkStart(6), getChunkStart(7));
+        assertEquals(0, stream.awaitBytes(getChunkStart(7), 0, waitingRequests));
+        assertEquals(List.of(7), stream.getReadChunks());
+
+        // Another one reads at the front. The latest comes first
+        Future<Long> front = executor.submit(() -> stream.awaitBytes(getChunkStart(1), 30_000, waitingRequests));
+        awaitWaiting(waitingRequests, 1);
+        assertEquals(List.of(1, 7), stream.getReadChunks());
+        assertEquals(0, stream.awaitBytes(getChunkStart(8), 0, waitingRequests));
+        assertEquals("The front has waited since before that", List.of(7, 1), stream.getReadChunks());
+
+        // The first one has left
+        Thread.sleep(2100);
+        assertEquals(List.of(), stream.getReadChunks());
+        video.putBack(1);
+        assertTrue(front.get(5, TimeUnit.SECONDS) > 0);
+
+        assertEquals(0, stream.awaitBytes(getChunkStart(8), 0, waitingRequests));
+        manager.cancel(video.signature58);
+        assertEquals(List.of(), stream.getReadChunks());
+    }
+
+    @Test
+    public void testManyJumpsAndAnotherPlayer() throws Exception {
+        content = PublishedVideo.createMp4(30_000_000, 1000, true);
+        PublishedVideo video = PublishedVideo.publishStored("alice", "alice", "clip", content);
+        video.putBackMetadata();
+        video.putBack(0);
+        video.putBack(video.getChunkCount() - 1);
+        ArbitraryDataStream stream = manager.getOrStart(Service.VIDEO, "alice", "clip");
+        assertTrue(stream.awaitOpen(5000, 5000, waitingRequests));
+
+        // Core can't see that a player doesn't wait for the earlier ones any more
+        Future<Long> other = executor.submit(() -> stream.awaitBytes(getChunkStart(3) + 1000, 30_000, waitingRequests));
+        awaitWaiting(waitingRequests, 1);
+        List<Integer> expected = new ArrayList<>(List.of(3));
+        List<Future<Long>> jumps = new ArrayList<>();
+        for (int i = 1; i <= 10; i++) {
+            int chunk = 5 * i;
+            jumps.add(executor.submit(() -> stream.awaitBytes(getChunkStart(chunk) + 1000, 30_000, waitingRequests)));
+            awaitWaiting(waitingRequests, 1 + i);
+            expected.add(0, chunk);
+        }
+        Thread.sleep(2100);
+        assertEquals("Those that wait stay, however long", expected, stream.getReadChunks());
+
+        // The other one goes on with its next chunk, and is the latest then
+        video.putBack(3);
+        assertEquals(getChunkStart(4) - getChunkStart(3) - 1000, (long) other.get(5, TimeUnit.SECONDS));
+        assertEquals(0, stream.awaitBytes(getChunkStart(4), 0, waitingRequests));
+        assertEquals(4, (int) stream.getReadChunks().get(0));
+        video.putBack(4);
+        assertReads(stream, getChunkStart(4), getChunkStart(5));
+        assertEquals("Also while it has something to read, or the others would take its place", 4, (int) stream.getReadChunks().get(0));
+
+        // Once their chunks came, they are gone too
+        for (int i = 1; i <= 10; i++) {
+            video.putBack(5 * i);
+            assertTrue(jumps.get(i - 1).get(5, TimeUnit.SECONDS) > 0);
+        }
+        Thread.sleep(2100);
+        assertEquals(List.of(), stream.getReadChunks());
+    }
+
+    @Test
+    public void testRequestForTheIndexIsNoJump() throws Exception {
+        // It has its own place in the order, after the first chunks
+        content = PublishedVideo.createMp4WithIndexAtEnd(6_000_000, 1_500_000);
+        PublishedVideo video = PublishedVideo.publishStored("alice", "alice", "end", content);
+        int last = video.getChunkCount() - 1;
+        video.putBackMetadata();
+        video.putBack(last);
+        video.putBack(0);
+        ArbitraryDataStream stream = manager.getOrStart(Service.VIDEO, "alice", "end");
+        assertTrue(stream.awaitOpen(5000, 5000, waitingRequests));
+        int indexStart = 4_500_000;
+        assertEquals(0, stream.awaitBytes(indexStart, 0, waitingRequests));
+        assertEquals(List.of(), stream.getReadChunks());
+        assertEquals(4, stream.getWantedEndChunkCount());
+
+        // Its first part is enough to go on
+        video.putBack(last - 3);
+        assertReads(stream, indexStart, getChunkStart(last - 2));
+        assertEquals(0, stream.awaitBytes(getChunkStart(last - 2), 150, waitingRequests));
+        // And that is the start of a jump
+        assertEquals(0, stream.awaitBytes(getChunkStart(5) + 1000, 0, waitingRequests));
+        assertEquals(List.of(5), stream.getReadChunks());
+    }
+
+    @Test
+    public void testPlayersEverywhereWhileChunksArrive() throws Exception {
+        content = PublishedVideo.createMp4(20_000_000, 1000, true);
+        for (int round = 0; round < 3; round++) {
+            PublishedVideo video = PublishedVideo.publishStored("alice", "alice", "clip" + round, content);
+            ArbitraryDataStream stream = manager.getOrStart(Service.VIDEO, "alice", "clip" + round);
+            List<Future<Integer>> players = new ArrayList<>();
+            for (int i = 0; i < 8; i++) {
+                Random random = new Random(100 * round + i);
+                players.add(executor.submit(() -> {
+                    while (!stream.awaitOpen(1000, 1000, waitingRequests)) {
+                        assertEquals(State.OPENING, stream.getState());
+                    }
+                    int read = 0;
+                    try (SeekableByteChannel channel = stream.open()) {
+                        for (int jump = 0; jump < 12; jump++) {
+                            int position = random.nextInt(content.length);
+                            int end = Math.min(content.length, position + random.nextInt(3_000_000));
+                            while (position < end) {
+                                int available = (int) Math.min(stream.awaitBytes(position, 10_000, waitingRequests), end - position);
+                                assertTrue(position + ": " + available + ", " + stream.getState(), available > 0);
+                                assertSameBytes(Arrays.copyOfRange(content, position, position + available), read(channel, position, available));
+                                position += available;
+                                read += available;
+                            }
+                        }
+                    }
+                    return read;
+                }));
+            }
+            video.putBackMetadata();
+            List<Integer> order = IntStream.range(0, video.getChunkCount()).boxed().collect(Collectors.toList());
+            Collections.shuffle(order, new Random(round));
+            for (int index : order) {
+                video.putBack(index);
+                Thread.sleep(10);
+            }
+            // The build may take it at any time
+            Path output = manager.takeOutput(video.transactionData.getSignature());
+            assertSameBytes(content, Files.readAllBytes(output.resolve(PublishedVideo.FILENAME)));
+            for (Future<Integer> player : players) {
+                assertTrue(player.get(30, TimeUnit.SECONDS) > 0);
+            }
+            assertEquals(State.TAKEN, stream.getState());
+            assertEquals(List.of(), stream.getReadChunks());
+        }
+    }
+
+    @Test
     public void testIndexThatCannotBeReadAlone() throws Exception {
         byte[] content = createMp4OfLetters(5_000_000, 600_000);
         PublishedVideo video = PublishedVideo.publish("alice", "alice", "end", content);
@@ -949,10 +1386,14 @@ public class ArbitraryDataStreamTests extends StreamingCommon {
     @Test
     public void testNothingHappensWithoutRequests() throws Exception {
         content = PublishedVideo.createMp4(3_000_000, 1000, true);
-        PublishedVideo video = PublishedVideo.publish("alice", "alice", "clip", content);
+        testNothingHappensWithoutRequests("deflated", PublishedVideo.publish("alice", "alice", "deflated", content));
+        testNothingHappensWithoutRequests("stored", PublishedVideo.publishStored("alice", "alice", "stored", content));
+    }
+
+    private void testNothingHappensWithoutRequests(String identifier, PublishedVideo video) throws Exception {
         video.putBackAll();
         Files.delete(video.getChunkPath(4));
-        ArbitraryDataStream stream = manager.getOrStart(Service.VIDEO, "alice", "clip");
+        ArbitraryDataStream stream = manager.getOrStart(Service.VIDEO, "alice", identifier);
         assertTrue(stream.awaitOpen(5000, 5000, waitingRequests));
         assertTrue(stream.awaitBytes(1_000_000, 5000, waitingRequests) > 0);
         Path file = getFile(stream);
@@ -963,16 +1404,16 @@ public class ArbitraryDataStreamTests extends StreamingCommon {
         manager.cleanup(now + 9 * MINUTE);
         assertEquals(size, Files.size(file));
         assertEquals(State.RUNNING, stream.getState());
-        assertFalse(createReader("clip").isBuilding());
-        assertFalse(createReader("clip").isCachedDataAvailable());
+        assertFalse(identifier, createReader(identifier).isBuilding());
+        assertFalse(createReader(identifier).isCachedDataAvailable());
 
         manager.cleanup(now + 11 * MINUTE);
         assertEquals(State.ENDED, stream.getState());
         assertEquals(0, countStreamFolders());
-        assertNull(manager.getRunning(Service.VIDEO, "alice", "clip"));
+        assertNull(manager.getRunning(Service.VIDEO, "alice", identifier));
 
         // The chunks are still there
-        ArbitraryDataStream newStream = manager.getOrStart(Service.VIDEO, "alice", "clip");
+        ArbitraryDataStream newStream = manager.getOrStart(Service.VIDEO, "alice", identifier);
         assertSameBytes(content, readAll(newStream, waitingRequests));
         assertFalse("The old stream must not delete it", getFile(newStream).equals(file));
     }

@@ -1,8 +1,10 @@
 package org.qortal.test.common;
 
+import org.mockito.MockedStatic;
 import org.qortal.account.PrivateKeyAccount;
 import org.qortal.arbitrary.ArbitraryDataFile;
 import org.qortal.arbitrary.misc.Service;
+import org.qortal.arbitrary.stream.MediaFormat;
 import org.qortal.data.transaction.ArbitraryTransactionData;
 import org.qortal.data.transaction.ArbitraryTransactionData.Method;
 import org.qortal.data.transaction.RegisterNameTransactionData;
@@ -21,6 +23,10 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
+
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.mockStatic;
 
 /** A published resource whose files were taken away, to put them back one by one as if they were downloaded. */
 public class PublishedVideo {
@@ -64,8 +70,22 @@ public class PublishedVideo {
         return publish(name, account, Service.VIDEO, identifier, content, ArbitraryDataFile.CHUNK_SIZE);
     }
 
+    /** Deflated, as all videos were before Core stored them in the zip as they are. */
     public static PublishedVideo publish(String name, String account, Service service, String identifier, byte[] content,
                                          int chunkSize) throws DataException, IOException {
+        try (MockedStatic<MediaFormat> mediaFormat = mockStatic(MediaFormat.class, CALLS_REAL_METHODS)) {
+            mediaFormat.when(() -> MediaFormat.isCompressedMedia(any())).thenReturn(false);
+            return publishNow(name, account, service, identifier, content, chunkSize);
+        }
+    }
+
+    /** As Core does it now. */
+    public static PublishedVideo publishStored(String name, String account, String identifier, byte[] content) throws DataException, IOException {
+        return publishNow(name, account, Service.VIDEO, identifier, content, ArbitraryDataFile.CHUNK_SIZE);
+    }
+
+    private static PublishedVideo publishNow(String name, String account, Service service, String identifier, byte[] content,
+                                             int chunkSize) throws DataException, IOException {
         Path folder = Files.createTempDirectory("video");
         Path file = folder.resolve(FILENAME);
         try (final Repository repository = RepositoryManager.getRepository()) {

@@ -35,6 +35,7 @@ import org.qortal.utils.NTP;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
@@ -548,6 +549,46 @@ public class ArbitraryTransactionTests extends Common {
             File outputFile = Paths.get(arbitraryDataReader.getFilePath().toString(), "data").toFile();
 
             assertArrayEquals(Crypto.digest(outputFile), Crypto.digest(path1.toFile()));
+        }
+    }
+
+    @Test
+    public void testFolderWithOneFileIsOffChain() throws DataException, IOException, MissingDataException, IllegalAccessException {
+        try (final Repository repository = RepositoryManager.getRepository()) {
+            // Set difficulty to 1 to speed up the tests
+            FieldUtils.writeField(ArbitraryDataManager.getInstance(), "powDifficulty", 1, true);
+
+            PrivateKeyAccount alice = Common.getTestAccount(repository, "alice");
+            String publicKey58 = Base58.encode(alice.getPublicKey());
+            String name = "TEST"; // Can be anything for this test
+            String identifier = null; // Not used for this test
+            Service service = Service.ARBITRARY_DATA;
+            int chunkSize = 1000;
+
+            // Register the name to Alice
+            RegisterNameTransactionData transactionData = new RegisterNameTransactionData(TestTransaction.generateBase(alice), name, "");
+            transactionData.setFee(new RegisterNameTransaction(null, null).getUnitFee(transactionData.getTimestamp()));
+            TransactionUtils.signAndMint(repository, transactionData, alice);
+
+            // On some file systems the folder itself is small enough for the chain, e.g. in /tmp if that is a tmpfs
+            Path folder = ArbitraryUtils.generateRandomDataPath(5000);
+            Path link = Files.createTempDirectory("link").resolve("folder");
+            Files.createSymbolicLink(link, folder);
+            for (Path path : new Path[] {folder, link}) {
+                ArbitraryDataFile arbitraryDataFile = ArbitraryUtils.createAndMintTxn(repository, publicKey58, path, name,
+                        identifier, ArbitraryTransactionData.Method.PUT, service, alice, chunkSize);
+
+                // As a zip, which has the name of the file
+                ArbitraryTransactionData arbitraryTransactionData = (ArbitraryTransactionData) repository.getTransactionRepository()
+                        .fromSignature(arbitraryDataFile.getSignature());
+                assertEquals(ArbitraryTransactionData.DataType.DATA_HASH, arbitraryTransactionData.getDataType());
+                assertEquals(ArbitraryTransactionData.Compression.ZIP, arbitraryTransactionData.getCompression());
+
+                ArbitraryDataReader arbitraryDataReader = new ArbitraryDataReader(name, ArbitraryDataFile.ResourceIdType.NAME, service, identifier);
+                arbitraryDataReader.loadSynchronously(true);
+                File outputFile = Paths.get(arbitraryDataReader.getFilePath().toString(), "file.txt").toFile();
+                assertArrayEquals(Crypto.digest(outputFile), Crypto.digest(folder.resolve("file.txt").toFile()));
+            }
         }
     }
 

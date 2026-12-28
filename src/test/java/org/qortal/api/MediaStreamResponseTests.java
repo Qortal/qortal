@@ -572,14 +572,102 @@ public class MediaStreamResponseTests extends StreamingCommon {
     }
 
     @Test
+    public void testJumpAhead() throws Exception {
+        content = PublishedVideo.createMp4(6_000_000, 1000, true);
+        video = PublishedVideo.publishStored("alice", "alice", "long", content);
+        video.putBackMetadata();
+        for (int i : new int[] {0, 6, 7, video.getChunkCount() - 1}) {
+            video.putBack(i);
+        }
+        try (Connection connection = new Connection()) {
+            connection.ask("long", "bytes=0-99999");
+            assertEquals(206, connection.readHeader());
+            assertSameBytes(Arrays.copyOf(content, 100_000), connection.readBody());
+
+            // From the middle, where a border between two chunks is at about 3,670,000, and up to what is missing
+            int start = 3_200_000;
+            int there = 4_100_000 - start;
+            connection.ask("long", "bytes=" + start + "-");
+            assertEquals(206, connection.readHeader());
+            assertEquals("bytes 3200000-5297151/6000000", connection.getHeader("Content-Range"));
+            assertEquals("2097152", connection.getHeader("Content-Length"));
+            assertSameBytes(Arrays.copyOfRange(content, start, start + there), connection.input.readNBytes(there));
+            video.putBack(8);
+            video.putBack(9);
+            video.putBack(10);
+            assertSameBytes(Arrays.copyOfRange(content, start + there, 5_297_152), connection.input.readNBytes(2_097_152 - there));
+
+            // Over the end, and back to the start
+            connection.ask("long", "bytes=5900000-9999999");
+            assertEquals(206, connection.readHeader());
+            assertEquals("bytes 5900000-5999999/6000000", connection.getHeader("Content-Range"));
+            assertSameBytes(Arrays.copyOfRange(content, 5_900_000, 6_000_000), connection.readBody());
+            connection.ask("long", "bytes=1000-1999");
+            assertEquals(206, connection.readHeader());
+            assertSameBytes(Arrays.copyOfRange(content, 1000, 2000), connection.readBody());
+
+            // Where nothing comes, it is asked again
+            MediaStreamResponse.dataTimeout = 300;
+            connection.ask("long", "bytes=2000000-");
+            assertEquals(307, connection.readHeader());
+            connection.ask("long", "bytes=4000000-4000999");
+            assertEquals(206, connection.readHeader());
+            assertSameBytes(Arrays.copyOfRange(content, 4_000_000, 4_001_000), connection.readBody());
+        }
+    }
+
+    @Test
+    public void testPlayerJumpsAndLeaves() throws Exception {
+        content = PublishedVideo.createMp4(6_000_000, 1000, true);
+        video = PublishedVideo.publishStored("alice", "alice", "long", content);
+        video.putBackMetadata();
+        video.putBack(0);
+        video.putBack(video.getChunkCount() - 1);
+        MediaStreamResponse.dataTimeout = 1500;
+        // Ten times, and never waits for the answer
+        for (int i = 1; i <= 10; i++) {
+            try (Connection connection = new Connection()) {
+                connection.ask("long", "bytes=" + 500_000 * i + "-");
+            }
+        }
+        try (Connection connection = new Connection()) {
+            connection.ask("long", "bytes=3000000-3099999");
+            Thread.sleep(500);
+            video.putBack(5);
+            assertEquals(206, connection.readHeader());
+            assertSameBytes(Arrays.copyOfRange(content, 3_000_000, 3_100_000), connection.readBody());
+        }
+        // Those that it left behind are over, and don't count as readers any more
+        Thread.sleep(1500 + 2000 + 500);
+        assertEquals(List.of(), getStream("long").getReadChunks());
+        assertEquals(State.RUNNING, getStream("long").getState());
+    }
+
+    @Test
     public void testWholePlayback() throws Exception {
         content = PublishedVideo.createMp4(10_000_000, 1000, true);
         video = PublishedVideo.publish("alice", "alice", "long", content);
+        assertPlayedAndBuilt(0, 0, 0);
+    }
+
+    @Test
+    public void testWholePlaybackWithJumps() throws Exception {
+        content = PublishedVideo.createMp4(10_000_000, 1000, true);
+        video = PublishedVideo.publishStored("alice", "alice", "long", content);
+        assertPlayedAndBuilt(0, 4_000_000, 9_000_000);
+    }
+
+    /** With a player for each of these positions, that starts there and goes back to the start later. */
+    private void assertPlayedAndBuilt(int... positions) throws Exception {
         MediaStreamResponse.dataTimeout = 300;
         executor.submit(new ArbitraryDataBuilderThread(false));
         List<Future<?>> players = new ArrayList<>();
-        for (int i = 0; i < 3; i++) {
-            players.add(executor.submit(this::play));
+        for (int position : positions) {
+            players.add(executor.submit(() -> {
+                play(position, content.length);
+                play(0, position);
+                return null;
+            }));
         }
 
         video.putBackMetadata();
@@ -598,19 +686,20 @@ public class MediaStreamResponseTests extends StreamingCommon {
         assertSameBytes(content, Files.readAllBytes(getBuiltFile("long")));
     }
 
-    private Void play() throws Exception {
+    private void play(int start, int end) throws Exception {
         ByteArrayOutputStream received = new ByteArrayOutputStream();
         Connection connection = new Connection();
         try {
-            while (received.size() < content.length) {
-                connection.ask("long", "bytes=" + received.size() + "-");
+            while (received.size() < end - start) {
+                int position = start + received.size();
+                connection.ask("long", "bytes=" + position + "-" + (end < content.length ? end - 1 : ""));
                 int status = connection.readHeader();
                 if (status == 307) {
                     continue;
                 }
                 if (status != CLOSED) {
                     assertEquals(206, status);
-                    assertTrue(connection.getHeader("Content-Range").startsWith("bytes " + received.size() + "-"));
+                    assertTrue(connection.getHeader("Content-Range").startsWith("bytes " + position + "-"));
                     assertTrue(connection.getHeader("Content-Range").endsWith("/" + content.length));
                     byte[] body = connection.readBody();
                     received.write(body);
@@ -625,8 +714,7 @@ public class MediaStreamResponseTests extends StreamingCommon {
         } finally {
             connection.close();
         }
-        assertSameBytes(content, received.toByteArray());
-        return null;
+        assertSameBytes(Arrays.copyOfRange(content, start, end), received.toByteArray());
     }
 
     private void putBackFirstChunks(int count) throws IOException {

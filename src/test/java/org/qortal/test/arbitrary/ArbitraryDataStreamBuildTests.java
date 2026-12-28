@@ -219,6 +219,20 @@ public class ArbitraryDataStreamBuildTests extends StreamingCommon {
     }
 
     @Test
+    public void testStoredVideoIsBuilt() throws Exception {
+        for (boolean isStreamed : new boolean[] {false, true}) {
+            changeSetting("qdnStreamingEnabled", isStreamed);
+            content = PublishedVideo.createMp4(SIZE, 1000, true);
+            video = PublishedVideo.publishStored("alice", "alice", "clip", content);
+            video.putBackAll();
+            ArbitraryDataStream stream = getStream();
+            assertEquals(isStreamed, stream != null && stream.awaitOpen(5000, 5000, waitingRequests));
+            assertSameBytes(content, build());
+            assertEquals(isStreamed, stream != null && stream.getState() == State.TAKEN);
+        }
+    }
+
+    @Test
     public void testBuildWorksIfNobodyAskedTheStream() throws Exception {
         ArbitraryDataStream stream = getStream();
         video.putBackAll();

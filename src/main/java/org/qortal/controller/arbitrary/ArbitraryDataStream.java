@@ -10,6 +10,7 @@ import org.qortal.arbitrary.metadata.ArbitraryDataTransactionMetadata;
 import org.qortal.arbitrary.stream.ChunkFiles;
 import org.qortal.arbitrary.stream.MediaFormat;
 import org.qortal.arbitrary.stream.NotStreamableException;
+import org.qortal.arbitrary.stream.ZipChunkDecoder;
 import org.qortal.arbitrary.stream.ZipDirectory;
 import org.qortal.arbitrary.stream.ZipEndDecoder;
 import org.qortal.arbitrary.stream.ZipMediaDecoder;
@@ -30,13 +31,22 @@ import java.nio.file.StandardOpenOption;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.stream.Collectors;
 
 /**
  * A video or audio file that can be played while its chunks are still being downloaded. It has no thread of
  * its own: a request that needs more bytes decodes the next chunk if it is there, and otherwise waits for it.
  * The bytes go into one growing file that all requests read, and that the build takes in the end.
+ * <p>
+ * If the file is in the zip as it is, a request for a later part only needs the chunks that have it. They are decoded
+ * out of their turn, and once more in their turn, as only that checks the complete file.
  */
 public class ArbitraryDataStream {
 
@@ -66,6 +76,8 @@ public class ArbitraryDataStream {
     private static final long MAX_REPEAT_TIME_MS = 4 * 60 * 1000L;
     /** A page that waits asks for the status every second or two, if the node isn't busy. */
     private static final long AWAITED_TIME_MS = 5 * 1000L;
+    /** A player asks for the next part of the file sooner than this, unless it has enough for a while, or is gone. */
+    private static final long READING_TIME_NS = TimeUnit.SECONDS.toNanos(2);
     private static final long MIN_FREE_SPACE = 1024 * 1024 * 1024L;
 
     private final ArbitraryTransactionData transactionData;
@@ -91,12 +103,16 @@ public class ArbitraryDataStream {
     private volatile long availableEnd = Long.MAX_VALUE;
     /** How many of the last chunks that takes, 0 if it doesn't work, -1 if it wasn't tried yet. */
     private volatile int endChunkCount = -1;
+    /** Where the requests read. Each has a thread of its own as long as it lasts. */
+    private final Map<Thread, Reader> readers = new ConcurrentHashMap<>();
 
     /** For everything below, and to change the state. Fair, or requests would wait until the build has decoded all the rest. */
     private final ReentrantLock lock = new ReentrantLock(true);
     private volatile ChunkFiles chunks;
     private ZipMediaDecoder decoder;
     private ZipEndDecoder endDecoder;
+    /** Only if the file is in the zip as it is, and once the first chunk is decoded. */
+    private volatile ZipChunkDecoder chunkDecoder;
     private MessageDigest completeHash;
     private OutputStream output;
     private int nextChunk = 0;
@@ -105,6 +121,17 @@ public class ArbitraryDataStream {
     private boolean isComplete = false;
     private long nextDownloadCheck = System.nanoTime();
     private long nextDirectRequest = System.nanoTime();
+
+    private static class Reader {
+        final long position;
+        final long asked;
+        final long lastUsed = System.nanoTime();
+
+        Reader(long position, long asked) {
+            this.position = position;
+            this.asked = asked;
+        }
+    }
 
     /** @param folder only for this stream */
     ArbitraryDataStream(ArbitraryTransactionData transactionData, ArbitraryDataReader reader, Path folder) {
@@ -147,6 +174,14 @@ public class ArbitraryDataStream {
                 if (position >= this.availableEnd) {
                     return this.getSize() - position;
                 }
+                ZipChunkDecoder chunkDecoder = this.chunkDecoder;
+                if (chunkDecoder != null) {
+                    this.readers.put(Thread.currentThread(), new Reader(position, started));
+                    long availableAhead = chunkDecoder.getAvailable(position);
+                    if (availableAhead > 0) {
+                        return availableAhead;
+                    }
+                }
                 boolean isFound = this.state != State.OPENING || this.chunks != null;
                 if (System.nanoTime() - started >= TimeUnit.MILLISECONDS.toNanos(isFound ? timeoutMillis : searchTimeoutMillis)
                         || (place != null && !waitingRequests.mayStay(place))) {
@@ -154,7 +189,10 @@ public class ArbitraryDataStream {
                 }
                 MediaFormat.Needed needed = this.needed;
                 boolean isAtEnd = needed != null && position >= needed.end;
-                if (!(isAtEnd && this.decodeEnd(needed.end)) && !this.decodeNextChunk(available)) {
+                // After a jump, the next chunk of the front doesn't help, and there may be many to decode before we would wait
+                boolean isNextWanted = chunkDecoder == null || !chunkDecoder.isInLaterChunk(position, available);
+                if (!this.decodeAhead(position) && !(isAtEnd && this.decodeEnd(needed.end))
+                        && !(isNextWanted && this.decodeNextChunk(available))) {
                     this.lastAwaited = System.currentTimeMillis();
                     this.keepDownloading(true);
                     if (place == null) {
@@ -243,7 +281,36 @@ public class ArbitraryDataStream {
         if (needed.end == this.getSize()) {
             return 0;
         }
+        ZipChunkDecoder chunkDecoder = this.chunkDecoder;
+        if (chunkDecoder != null) {
+            return chunkDecoder.getEndChunkCount(needed.end);
+        }
         return this.endChunkCount >= 0 ? this.endChunkCount : ZipEndDecoder.getUsualChunkCount(this.getSize() - needed.end);
+    }
+
+    /**
+     * Where players read, if one of them has jumped ahead of the download and can go on there.
+     *
+     * @return the chunk that each of them needs next, that of the latest request first. None if nobody has jumped: then
+     * the chunks are needed in file order
+     */
+    public List<Integer> getReadChunks() {
+        ZipChunkDecoder chunkDecoder = this.chunkDecoder;
+        MediaFormat.Needed needed = this.needed;
+        if (chunkDecoder == null || needed == null) {
+            return Collections.emptyList();
+        }
+        long now = System.nanoTime();
+        this.readers.values().removeIf(reader -> now - reader.lastUsed > READING_TIME_NS);
+        List<Integer> readChunks = this.readers.values().stream()
+                // An index at the end has its own place in the order
+                .filter(reader -> reader.position < needed.end)
+                .sorted(Comparator.comparingLong((Reader reader) -> reader.asked - now).reversed())
+                .map(reader -> chunkDecoder.getNeededChunk(reader.position))
+                .distinct()
+                .collect(Collectors.toList());
+        int nextChunk = chunkDecoder.getNeededChunk(this.available);
+        return readChunks.stream().anyMatch(chunk -> chunk > nextChunk) ? readChunks : Collections.emptyList();
     }
 
     /**
@@ -469,6 +536,8 @@ public class ArbitraryDataStream {
         this.output = null;
         this.decoder = null;
         this.endDecoder = null;
+        this.chunkDecoder = null;
+        this.readers.clear();
         this.completeHash = null;
         this.chunks = null;
     }
@@ -507,6 +576,9 @@ public class ArbitraryDataStream {
 
             if (this.state == State.OPENING) {
                 this.checkStart();
+                if (this.directory.isStored()) {
+                    this.chunkDecoder = new ZipChunkDecoder(this.chunks, this.getKey(), this.decoder.getFileStart(), this.getSize(), this.file);
+                }
             }
             if (this.nextChunk == this.chunks.getCount()) {
                 this.finish();
@@ -528,6 +600,34 @@ public class ArbitraryDataStream {
     }
 
     /**
+     * Decodes the chunk with this position without those before it. Later it is decoded once more in its turn.
+     *
+     * @return false if that doesn't work, it isn't there, or it is its turn anyway
+     */
+    private boolean decodeAhead(long position) {
+        if (this.chunkDecoder == null) {
+            return false;
+        }
+        this.lock.lock();
+        try {
+            if (this.state != State.RUNNING || position >= this.getSize()
+                    || this.chunkDecoder.getNeededChunk(position) <= this.nextChunk) {
+                return false;
+            }
+            if (this.chunkDecoder.getAvailable(position) > 0) {
+                return true; // Another thread was faster
+            }
+            this.checkFreeSpace(0);
+            return this.chunkDecoder.decode(position, System.currentTimeMillis());
+        } catch (Exception e) {
+            this.fail(e);
+            return false;
+        } finally {
+            this.lock.unlock();
+        }
+    }
+
+    /**
      * Decodes the file from this position to the end, without what comes before it. Later it is decoded once more in its turn.
      *
      * @return false if not enough of the last chunks are there, or some of it is available already
@@ -539,10 +639,17 @@ public class ArbitraryDataStream {
             if (this.state != State.RUNNING || this.isComplete || this.availableEnd <= position || this.available > position) {
                 return false;
             }
+            this.checkFreeSpace(0);
+            if (this.chunkDecoder != null) {
+                boolean isDecoded = this.chunkDecoder.decodeEnd(position, System.currentTimeMillis());
+                if (isDecoded) {
+                    this.availableEnd = position;
+                }
+                return isDecoded;
+            }
             if (this.endDecoder == null) {
                 this.endDecoder = new ZipEndDecoder(this.directory, this.getKey(), position);
             }
-            this.checkFreeSpace(0);
             int count = this.endDecoder.decode(this.chunks, this.file, System.currentTimeMillis());
             this.endChunkCount = count > 0 ? count : this.endDecoder.getWantedChunkCount();
             if (count > 0) {
@@ -661,11 +768,41 @@ public class ArbitraryDataStream {
         this.startBuild();
     }
 
-    /** For the time after the last request, which often gets the last bytes before the build can start. */
+    /**
+     * For the time after the last request, which often gets the last bytes before the build can start. After a jump it gets
+     * them without all that is before them, so then the chunks tell. Doesn't wait for the requests.
+     */
     void buildIfComplete() {
-        if (this.state == State.RUNNING && this.available == this.getSize()) {
+        if (this.state != State.RUNNING) {
+            return;
+        }
+        boolean isComplete = this.available == this.getSize();
+        if (!isComplete && this.isPlayedToEnd() && this.lock.tryLock()) {
+            try {
+                isComplete = this.areChunksThere();
+            } finally {
+                this.lock.unlock();
+            }
+        }
+        if (isComplete) {
             this.startBuild();
         }
+    }
+
+    /**
+     * Whether a player has jumped ahead and read on to the end. Not if it only looked into the middle, or for an index or
+     * tags at the end: what nobody wants isn't decoded.
+     */
+    private boolean isPlayedToEnd() {
+        ZipChunkDecoder chunkDecoder = this.chunkDecoder;
+        MediaFormat.Needed needed = this.needed;
+        if (chunkDecoder == null || needed == null) {
+            return false;
+        }
+        long last = needed.end - 1;
+        long before = Math.max(last - ArbitraryDataFile.CHUNK_SIZE, 0);
+        return (last < this.available || chunkDecoder.getAvailable(last) > 0)
+                && (before < this.available || chunkDecoder.getAvailable(before) > 0);
     }
 
     private void startBuild() {

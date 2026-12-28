@@ -27,6 +27,7 @@ import java.util.Random;
 import java.util.zip.CRC32;
 import java.util.zip.Deflater;
 import java.util.zip.ZipEntry;
+import java.util.zip.ZipException;
 import java.util.zip.ZipInputStream;
 import java.util.zip.ZipOutputStream;
 
@@ -68,9 +69,11 @@ public class ZipMediaDecoderTests {
 
     private void assertSameFile(String name) throws Exception {
         byte[] video = randomBytes(3000);
-        Decoded decoded = compareWithUnzip(zip("data/" + name, video));
-        assertNull(name, decoded.problem);
-        assertArrayEquals(name, video, decoded.bytes);
+        for (byte[] zip : List.of(zip("data/" + name, video), zipStored("data/" + name, video))) {
+            Decoded decoded = compareWithUnzip(zip);
+            assertNull(name, decoded.problem);
+            assertArrayEquals(name, video, decoded.bytes);
+        }
     }
 
     @Test
@@ -122,17 +125,145 @@ public class ZipMediaDecoderTests {
             out.putNextEntry(entry);
             out.write(video);
         }));
+    }
+
+    @Test
+    public void testStoredFile() throws Exception {
+        // Also with its end, or the directory, on the border of two chunks
+        for (int length = 1; length < 2 * CHUNK_SIZE; length++) {
+            byte[] video = randomBytes(length);
+            Decoded decoded = compareWithUnzip(zipStored(NAME, video));
+            assertNull(length + " bytes", decoded.problem);
+            assertArrayEquals(video, decoded.bytes);
+        }
+    }
+
+    @Test
+    public void testStoredFileStartsWithTheFirstChunk() throws Exception {
+        byte[] video = randomBytes(3000);
+        byte[] encrypted = encrypt(zipStored(NAME, video));
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        try (ZipMediaDecoder decoder = new ZipMediaDecoder(ZipDirectory.parse(encrypted, encrypted.length, KEY), KEY)) {
+            decoder.decode(Arrays.copyOf(encrypted, CHUNK_SIZE), out);
+            int available = CHUNK_SIZE - 16 - HEADERS_LENGTH;
+            assertEquals(available, decoder.getWritten());
+            assertEquals(HEADERS_LENGTH, decoder.getFileStart());
+            assertArrayEquals(Arrays.copyOf(video, available), out.toByteArray());
+        }
+    }
+
+    @Test
+    public void testOtherZipsWithStoredFiles() throws Exception {
+        byte[] video = randomBytes(3000);
+        assertRefused(zip(out -> addStored(out, NAME, video, new byte[0])));
+        assertRefused(zipStored("video.mp4", video));
+        assertRefused(zipStored("data/2026/video.mp4", video));
+        assertRefused(zipStored(NAME, new byte[0]));
+        assertRefused(zip(out -> {
+            addStored(out, "data/", new byte[0], new byte[0]);
+            addStored(out, NAME, video, new byte[0]);
+        }));
         assertRefused(zip(out -> {
             add(out, "data/", new byte[0]);
-            ZipEntry entry = new ZipEntry(NAME);
-            entry.setMethod(ZipEntry.STORED);
-            entry.setSize(video.length);
-            CRC32 crc = new CRC32();
-            crc.update(video);
-            entry.setCrc(crc.getValue());
-            out.putNextEntry(entry);
-            out.write(video);
+            addStored(out, NAME, video, new byte[] {1, 2, 0, 0});
         }));
+        byte[] twoFiles = zip(out -> {
+            add(out, "data/", new byte[0]);
+            addStored(out, NAME, video, new byte[0]);
+            addStored(out, "data/other.mp4", video, new byte[0]);
+        });
+        assertRefused(twoFiles);
+        // Unzipping gives both, whichever the directory lists
+        int directoryEnd = twoFiles.length - 22;
+        assertRefused(remove(twoFiles, directoryEnd - 60, 60));
+        assertRefused(remove(twoFiles, directoryEnd - 60 - 60, 60));
+    }
+
+    @Test
+    public void testNameThatIsNotUtf8() throws Exception {
+        // In the directory it is shorter than what it is read as, which is the name before the file. So the file starts and
+        // ends later than the directory tells, and its last two bytes are the first two of the directory
+        byte[] video = randomBytes(3000);
+        video[2998] = 'P';
+        video[2999] = 'K';
+        byte[] zip = zipStored("data/\ufffd.mp4", video);
+        int directory = getDirectory(zip);
+        int name = directory + 51 + 46;
+        byte[] changed = join(Arrays.copyOf(zip, directory - 2), Arrays.copyOfRange(zip, directory, name + 5),
+                new byte[] {(byte) 0xFF}, Arrays.copyOfRange(zip, name + 5 + 3, zip.length));
+        littleEndian(changed).putInt(changed.length - 22 + 16, directory - 2);
+        changed[directory - 2 + 51 + 28] -= 2;
+        try (ZipInputStream in = new ZipInputStream(new ByteArrayInputStream(changed))) {
+            in.getNextEntry();
+            assertEquals("data/\ufffd.mp4", in.getNextEntry().getName());
+            assertArrayEquals("The build can read it", video, in.readAllBytes());
+        }
+        assertRefused(changed);
+    }
+
+    @Test
+    public void testStoredFileWithDataDescriptor() throws Exception {
+        byte[] video = randomBytes(3000);
+        byte[] zip = zipStored(NAME, video);
+        int directory = getDirectory(zip);
+        ByteBuffer descriptor = littleEndian(new byte[16]).putInt((int) ZipEntry.EXTSIG).put(zip, 53 + 14, 12);
+        byte[] changed = join(Arrays.copyOf(zip, directory), descriptor.array(), Arrays.copyOfRange(zip, directory, zip.length));
+        littleEndian(changed).putInt(changed.length - 22 + 16, directory + 16);
+        assertRefused(changed);
+        changed[53 + 6] |= 8;
+        assertRefused(changed);
+
+        // The build can't read it either
+        try (ZipInputStream in = new ZipInputStream(new ByteArrayInputStream(changed))) {
+            in.getNextEntry();
+            in.getNextEntry();
+            fail();
+        } catch (ZipException e) {
+            // Expected
+        }
+    }
+
+    @Test
+    public void testWrongSizesAndChecksumOfStoredFile() throws Exception {
+        byte[] video = randomBytes(3000);
+        byte[] zip = zipStored(NAME, video);
+        for (int difference : new int[] {-1000, -1, 1, 1000}) {
+            // The last bytes are only good if all are
+            Decoded decoded = compareWithUnzip(lieInHeader(lieInDirectory(zip, CRC, difference), CRC, difference));
+            assertEquals("Unusual zip: wrong checksum", decoded.problem);
+            assertArrayEquals(video, decoded.bytes);
+
+            for (int field : new int[] {CRC, PACKED_SIZE, SIZE}) {
+                assertRefused(lieInHeader(zip, field, difference));
+                assertRefused(lieInDirectory(zip, field, difference));
+            }
+            byte[] otherSize = lieInHeader(lieInDirectory(zip, SIZE, difference), SIZE, difference);
+            assertRefused(otherSize);
+            assertRefused(lieInHeader(lieInDirectory(otherSize, PACKED_SIZE, difference), PACKED_SIZE, difference));
+        }
+        // As in the zip of a file over 4 GiB
+        byte[] zip64 = lieInHeader(lieInDirectory(zip, SIZE, -1 - 3000), SIZE, -1 - 3000);
+        assertRefused(lieInHeader(lieInDirectory(zip64, PACKED_SIZE, -1 - 3000), PACKED_SIZE, -1 - 3000));
+
+        // Other content
+        byte[] changed = zip.clone();
+        changed[HEADERS_LENGTH + 2000] ^= 1;
+        assertEquals("Unusual zip: wrong checksum", compareWithUnzip(changed).problem);
+    }
+
+    @Test
+    public void testDeflatedFileThatIsCalledStored() throws Exception {
+        byte[] video = randomBytes(3000);
+        for (byte[] zip : List.of(zip(NAME, video), zipStored(NAME, video))) {
+            int inHeader = 53 + 8;
+            int inDirectory = getDirectory(zip) + 51 + 10;
+            int other = zip[inHeader] ^ 8;
+            for (int index : new int[] {inHeader, inDirectory}) {
+                byte[] changed = zip.clone();
+                changed[index] = (byte) other;
+                assertRefused(changed);
+            }
+        }
     }
 
     @Test
@@ -165,12 +296,22 @@ public class ZipMediaDecoderTests {
 
     @Test
     public void testEveryByteAroundTheFile() throws Exception {
-        byte[] video = randomBytes(1000);
-        byte[] zip = zip(NAME, video);
+        byte[] zip = zip(NAME, randomBytes(1000));
+        // The others are times, versions, and what neither of the two reads
+        assertTrue(countRefusedChanges(zip, getDescriptor(zip)) > 200);
+    }
+
+    @Test
+    public void testEveryByteAroundAStoredFile() throws Exception {
+        byte[] zip = zipStored(NAME, randomBytes(1000));
+        assertTrue(countRefusedChanges(zip, getDirectory(zip)) > 200);
+    }
+
+    private int countRefusedChanges(byte[] zip, int packedEnd) throws Exception {
         int refused = 0;
         for (int i = 0; i < zip.length; i++) {
             if (i == HEADERS_LENGTH) {
-                i = getDescriptor(zip);
+                i = packedEnd;
             }
             for (int change : new int[] {0x01, 0xFF}) {
                 byte[] changed = zip.clone();
@@ -182,8 +323,7 @@ public class ZipMediaDecoderTests {
                 }
             }
         }
-        // The others are times, versions, and what neither of the two reads
-        assertTrue(refused > 200);
+        return refused;
     }
 
     @Test
@@ -247,6 +387,34 @@ public class ZipMediaDecoderTests {
             byte[] zip = zip(NAME, random.nextBoolean() ? randomBytes(length) : compressibleBytes(length));
             if (random.nextInt(4) == 0) {
                 zip = lie(zip, random.nextInt(3) * 4, random.nextInt(4000) - 2000);
+            }
+            for (int edits = random.nextInt(4); edits > 0; edits--) {
+                zip = damage(zip);
+            }
+            Decoded decoded = compareWithUnzip(zip);
+            if (decoded.problem == null) {
+                complete++;
+            } else if (decoded.bytes.length > 0) {
+                partial++;
+            } else {
+                refused++;
+            }
+        }
+        // Otherwise this test shows little
+        assertTrue(complete > 300);
+        assertTrue(partial > 300);
+        assertTrue(refused > 300);
+    }
+
+    @Test
+    public void testThousandsOfDamagedZipsWithStoredFiles() throws Exception {
+        int complete = 0, partial = 0, refused = 0;
+        for (int i = 0; i < 4000; i++) {
+            byte[] zip = zipStored(NAME, randomBytes(600 + random.nextInt(3000)));
+            if (random.nextInt(4) == 0) {
+                int field = random.nextInt(3) * 4;
+                int difference = random.nextInt(4000) - 2000;
+                zip = lieInHeader(random.nextInt(4) == 0 ? zip : lieInDirectory(zip, field, difference), field, difference);
             }
             for (int edits = random.nextInt(4); edits > 0; edits--) {
                 zip = damage(zip);
@@ -380,9 +548,50 @@ public class ZipMediaDecoderTests {
         });
     }
 
+    /** Like ZipUtils.zipStored(), for file names that not every system allows. */
+    private static byte[] zipStored(String name, byte[] content) throws IOException {
+        return zip(out -> {
+            add(out, "data/", new byte[0]);
+            addStored(out, name, content, new byte[0]);
+        });
+    }
+
+    private static void addStored(ZipOutputStream out, String name, byte[] content, byte[] extra) throws IOException {
+        ZipEntry entry = new ZipEntry(name);
+        entry.setMethod(ZipEntry.STORED);
+        entry.setSize(content.length);
+        CRC32 crc = new CRC32();
+        crc.update(content);
+        entry.setCrc(crc.getValue());
+        entry.setExtra(extra);
+        out.putNextEntry(entry);
+        out.write(content);
+        out.closeEntry();
+    }
+
+    private static int getDirectory(byte[] zip) {
+        return littleEndian(zip).getInt(zip.length - 22 + 16);
+    }
+
     /** Where the data descriptor is, right behind the packed file. */
     private static int getDescriptor(byte[] zip) {
-        return littleEndian(zip).getInt(zip.length - 22 + 16) - 16;
+        return getDirectory(zip) - 16;
+    }
+
+    /** Changes a field in the header before a stored file. */
+    private static byte[] lieInHeader(byte[] zip, int field, int difference) {
+        return add(zip, 53 + 14 + field, difference);
+    }
+
+    private static byte[] lieInDirectory(byte[] zip, int field, int difference) {
+        return add(zip, getDirectory(zip) + 51 + 16 + field, difference);
+    }
+
+    private static byte[] add(byte[] zip, int index, int difference) {
+        byte[] changed = zip.clone();
+        ByteBuffer buffer = littleEndian(changed);
+        buffer.putInt(index, buffer.getInt(index) + difference);
+        return changed;
     }
 
     /** Changes a field in the data descriptor and in the directory. */

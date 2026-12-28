@@ -114,6 +114,7 @@ public class ArbitraryDataFileRequestOrderTests {
     private ArbitraryDataFileManager files;
     private final List<FakePeer> peers = new ArrayList<>();
     private int unsentSearches = 0;
+    private List<Integer> readChunks = Collections.emptyList();  // Where players read that have jumped ahead
     private final List<RecordingSendManager> sendManagers = new ArrayList<>();
 
     private final byte[] signature = new byte[64];
@@ -705,6 +706,47 @@ public class ArbitraryDataFileRequestOrderTests {
     }
 
     @Test
+    public void whereAPlayerJumpedIsRequestedFirst() throws Exception {
+        FakePeer peer = addPeer("127.0.0.1");
+        saveMetadata(metadataBytes);
+        streamWants(new AtomicInteger(0));
+        Object batch = batch(transaction(true));
+        addChunks(batch, peer);
+        send(batch, peer);
+        // In file order while nobody jumps
+        assertEquals(chunks58.subList(0, 7), sendManager(peer).hashes.subList(1, WINDOW_FOR_PLAYERS));
+
+        // It has enough to do. What it was asked for can't be called back, and it isn't asked for more than usual
+        readChunks = List.of(20);
+        send(batch, peer);
+        assertEquals(WINDOW_FOR_PLAYERS, sendManager(peer).hashes.size());
+        advance(500L);
+        receive(batch, 0, peer);
+        receive(batch, 1, peer);
+        send(batch, peer);
+        int size = sendManager(peer).hashes.size();
+        assertTrue(size > WINDOW_FOR_PLAYERS && size <= WINDOW_FOR_PLAYERS + 4);
+        assertEquals(chunks58.subList(20, 20 + size - WINDOW_FOR_PLAYERS), sendManager(peer).hashes.subList(WINDOW_FOR_PLAYERS, size));
+
+        // It jumps back, and what it doesn't wait for any more isn't requested yet
+        readChunks = List.of(12);
+        receive(batch, 2, peer);
+        send(batch, peer);
+        List<String> next = sendManager(peer).hashes.subList(size, sendManager(peer).hashes.size());
+        assertTrue(next.size() >= 1);
+        assertEquals(chunks58.subList(12, 12 + next.size()), next);
+
+        // It is gone: the rest comes in file order
+        int before = sendManager(peer).hashes.size();
+        readChunks = Collections.emptyList();
+        receive(batch, 3, peer);
+        send(batch, peer);
+        next = sendManager(peer).hashes.subList(before, sendManager(peer).hashes.size());
+        assertTrue(next.size() >= 1);
+        assertEquals(chunks58.subList(7, 7 + next.size()), next);
+    }
+
+    @Test
     public void otherServicesDoNotWaitForAPlayer() throws Exception {
         FakePeer peer = addPeer("127.0.0.1");
         service = Service.WEBSITE;
@@ -737,6 +779,8 @@ public class ArbitraryDataFileRequestOrderTests {
                     return isAwaited.get();
                 case "getLastUsed":
                     return System.currentTimeMillis();
+                case "getReadChunks":
+                    return readChunks;
                 default:
                     return null;
             }

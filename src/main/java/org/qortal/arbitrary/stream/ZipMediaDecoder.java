@@ -21,7 +21,9 @@ import static org.qortal.arbitrary.stream.ZipDirectory.check;
 public class ZipMediaDecoder implements AutoCloseable {
 
     /** Data descriptor and UTF-8 (flags), deflated (method). */
-    private static final int FLAGS_AND_METHOD = 0x0008_0808;
+    private static final int DEFLATED = 0x0008_0808;
+    /** Only UTF-8 (flags), stored (method): the build can't read a stored file with a data descriptor. */
+    private static final int STORED = 0x0000_0800;
     /** The empty content of the folder and its data descriptor. */
     private static final byte[] FOLDER_CONTENT = {3, 0, 'P', 'K', 7, 8, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0};
 
@@ -30,10 +32,12 @@ public class ZipMediaDecoder implements AutoCloseable {
 
     private final ZipDirectory directory;
     private final SecretKey key;
-    private final Inflater inflater = new Inflater(true);
+    /** Null if the file is stored as it is. */
+    private final Inflater inflater;
     private final CRC32 crc = new CRC32();
     private final byte[] buffer = new byte[64 * 1024];
     private Cipher cipher;
+    private int fileStart;
     /** How much of the packed file is still to come. */
     private long packedRemaining;
     private long written = 0;
@@ -41,6 +45,7 @@ public class ZipMediaDecoder implements AutoCloseable {
     public ZipMediaDecoder(ZipDirectory directory, SecretKey key) {
         this.directory = directory;
         this.key = key;
+        this.inflater = directory.isStored ? null : new Inflater(true);
         this.packedRemaining = directory.packedSize;
     }
 
@@ -57,12 +62,19 @@ public class ZipMediaDecoder implements AutoCloseable {
             this.cipher.init(Cipher.DECRYPT_MODE, this.key, new IvParameterSpec(chunk, 0, 16));
             zip = this.cipher.update(chunk, 16, chunk.length - 16);
             start = this.checkHeaders(zip);
+            this.fileStart = start;
         } else {
             zip = this.cipher.update(chunk);
         }
 
         int length = (int) Math.min(zip.length - start, this.packedRemaining);
         this.packedRemaining -= length;
+        if (this.directory.isStored) {
+            this.written += length;
+            this.crc.update(zip, start, length);
+            out.write(zip, start, length);
+            return;
+        }
         this.inflater.setInput(zip, start, length);
         long maxWritten = this.written + MAX_LENGTH_OF_CHUNK;
         try {
@@ -81,22 +93,34 @@ public class ZipMediaDecoder implements AutoCloseable {
 
     /** @return where the packed file starts */
     private int checkHeaders(byte[] zip) throws NotStreamableException {
-        int folderContent = this.checkHeader(zip, 0, ZipDirectory.FOLDER);
-        check(Arrays.equals(zip, folderContent, ZipDirectory.FOLDER_ENTRY_LENGTH, FOLDER_CONTENT, 0, FOLDER_CONTENT.length), "folder has content");
-        return this.checkHeader(zip, ZipDirectory.FOLDER_ENTRY_LENGTH, this.directory.name);
+        ByteBuffer header = ByteBuffer.wrap(zip).order(ByteOrder.LITTLE_ENDIAN);
+        int folderContent = this.checkHeader(header, 0, ZipDirectory.FOLDER, DEFLATED);
+        int start = ZipDirectory.FOLDER_ENTRY_LENGTH;
+        check(Arrays.equals(zip, folderContent, start, FOLDER_CONTENT, 0, FOLDER_CONTENT.length), "folder has content");
+        int end = this.checkHeader(header, start, this.directory.name, this.directory.isStored ? STORED : DEFLATED);
+        // Without a data descriptor, the build uses what is here
+        check(!this.directory.isStored
+                || header.getInt(start + ZipEntry.LOCCRC) == (int) this.directory.crc
+                && header.getInt(start + ZipEntry.LOCSIZ) == (int) this.directory.packedSize
+                && header.getInt(start + ZipEntry.LOCLEN) == (int) this.directory.size, "directory and header differ");
+        return end;
     }
 
     /** @return the end of the header */
-    private int checkHeader(byte[] zip, int start, String name) throws NotStreamableException {
-        ByteBuffer header = ByteBuffer.wrap(zip).order(ByteOrder.LITTLE_ENDIAN);
+    private int checkHeader(ByteBuffer header, int start, String name, int flagsAndMethod) throws NotStreamableException {
         byte[] nameBytes = name.getBytes(StandardCharsets.UTF_8);
         int nameStart = start + ZipEntry.LOCHDR;
         int end = nameStart + nameBytes.length;
         check(header.getInt(start) == ZipEntry.LOCSIG
-                && header.getInt(start + ZipEntry.LOCFLG) == FLAGS_AND_METHOD
+                && header.getInt(start + ZipEntry.LOCFLG) == flagsAndMethod
                 && header.getInt(start + ZipEntry.LOCNAM) == nameBytes.length // And no extra field
-                && Arrays.equals(zip, nameStart, end, nameBytes, 0, nameBytes.length), "header");
+                && Arrays.equals(header.array(), nameStart, end, nameBytes, 0, nameBytes.length), "header");
         return end;
+    }
+
+    /** Where the packed file starts in the zip: after its header, so this is known when the first chunk is decoded. */
+    public int getFileStart() {
+        return this.fileStart;
     }
 
     /** How many bytes of the file were written so far. */
@@ -106,14 +130,17 @@ public class ZipMediaDecoder implements AutoCloseable {
 
     /** To be called after the last chunk. The build makes the same checks. */
     public void finish() throws NotStreamableException {
-        check(this.inflater.finished() && this.inflater.getBytesRead() == this.directory.packedSize, "wrong packed size");
+        check(this.directory.isStored || this.inflater.finished() && this.inflater.getBytesRead() == this.directory.packedSize,
+                "wrong packed size");
         check(this.written == this.directory.size, "wrong size");
         check(this.crc.getValue() == this.directory.crc, "wrong checksum");
     }
 
     @Override
     public void close() {
-        this.inflater.end();
+        if (this.inflater != null) {
+            this.inflater.end();
+        }
     }
 
 }

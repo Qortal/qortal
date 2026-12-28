@@ -249,6 +249,12 @@ public class ArbitraryDataStreamManager {
         return stream != null ? stream.getWantedEndChunkCount() : 0;
     }
 
+    /** See ArbitraryDataStream.getReadChunks. */
+    public List<Integer> getReadChunks(String signature58) {
+        ArbitraryDataStream stream = this.find(signature58);
+        return stream != null ? stream.getReadChunks() : Collections.emptyList();
+    }
+
     /**
      * How many chunks of this video or audio file a peer may be asked for at a time, if its window is larger.
      * <p>

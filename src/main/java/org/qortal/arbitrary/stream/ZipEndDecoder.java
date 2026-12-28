@@ -101,7 +101,7 @@ public class ZipEndDecoder {
         }
         this.triedCount = count;
         long zipStart = (long) (chunks.getCount() - count) * ArbitraryDataFile.CHUNK_SIZE;
-        int packedEnd = (int) (this.directory.getPackedEnd() - zipStart);
+        int packedEnd = (int) (this.directory.packedEnd - zipStart);
         try (SeekableByteChannel out = Files.newByteChannel(file, StandardOpenOption.WRITE)) {
             if (this.unpack(zip, packedEnd, out)) {
                 return count;

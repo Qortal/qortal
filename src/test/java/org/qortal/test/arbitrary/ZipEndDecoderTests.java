@@ -230,11 +230,12 @@ public class ZipEndDecoderTests extends Common {
         assertEquals(0, Files.size(file));
     }
 
+    /** Deflated, as all videos were before Core stored them in the zip as they are. */
     private void publish(byte[] content) throws Exception {
         video = content;
         Path source = Files.createTempDirectory(folder.getRoot().toPath(), "source").resolve("My video.mp4");
         Files.write(source, video);
-        ArbitraryDataWriter writer = new ArbitraryDataWriter(source, "alice", Service.VIDEO, "clip", Method.PUT, Compression.ZIP,
+        ArbitraryDataWriter writer = new ArbitraryDataWriter(source, "alice", Service.DOCUMENT, "clip", Method.PUT, Compression.ZIP,
                 null, null, null, null);
         writer.save();
         ArbitraryDataFile published = writer.getArbitraryDataFile();

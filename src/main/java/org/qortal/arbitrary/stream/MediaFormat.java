@@ -45,6 +45,16 @@ public class MediaFormat {
                 || Stream.of("ID3", "OggS", "fLaC", "RIFF", "FLV").anyMatch(text::startsWith);
     }
 
+    /** Whether this is video or audio that is compressed already, so that zipping it hardly makes it smaller. */
+    public static boolean isCompressedMedia(byte[] firstBytes) {
+        if (!isMedia(firstBytes)) {
+            return false;
+        }
+        int number = ByteBuffer.wrap(firstBytes).getInt();
+        return number != 0x52494646 // "RIFF": WAV isn't compressed, and AVI not always
+                && number >>> 17 != 0x7FFF; // Text in UTF-16 starts like MPEG audio of layer 1, which nobody uses
+    }
+
     /** What a player needs before it can play. */
     public static class Needed {
         /** So many bytes from the start. The size of the file if all of it is needed. */

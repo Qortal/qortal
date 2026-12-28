@@ -109,6 +109,141 @@ public class ArbitraryDataChunkRequestOrderTests {
     }
 
     @Test
+    public void whatAPlayerReadsComesFirst() {
+        List<byte[]> chunks = chunks(200);
+        ArbitraryDataChunkRequestOrder usual = ArbitraryDataChunkRequestOrder.fromMetadata(METADATA58, chunks);
+        assertSame(usual, usual.withReaders(Collections.emptyList()));
+        ArbitraryDataChunkRequestOrder order = usual.withReaders(List.of(100));
+        assertSame(order, order.withReaders(List.of(100)));
+
+        assertEquals(expected(chunks, range(100, 140), range(0, 100), range(140, 199)), sorted(order, chunks));
+        // Its window moves on, and what it has jumped over is in its usual place again
+        assertEquals(expected(chunks, range(101, 141), range(0, 101), range(141, 199)), sorted(order.withReaders(List.of(101)), chunks));
+        assertEquals(expected(chunks, range(150, 190), range(0, 150), range(190, 199)), sorted(order.withReaders(List.of(150)), chunks));
+        // Nobody is there any more
+        assertEquals(sorted(usual, chunks), sorted(order.withReaders(Collections.emptyList()), chunks));
+
+        // As much patience as with the start of the file
+        for (int i = 0; i < 199; i++) {
+            String chunk = at(chunks, i);
+            assertEquals(i <= 10 || i >= 100 && i < 108, order.isSoon(chunk));
+            assertEquals(order.isSoon(chunk), order.getSoon().contains(chunk));
+            if (i >= 100) {
+                assertEquals(i < 108 ? Long.valueOf(3_000L) : i < 140 ? Long.valueOf(6_000L) : null, order.patience(chunk));
+            } else {
+                assertEquals("The start is needed as before", usual.patience(chunk), order.patience(chunk));
+            }
+        }
+        assertEquals(Integer.MAX_VALUE, order.rank(hash58("not a chunk")));
+        assertNull(order.patience(hash58("not a chunk")));
+    }
+
+    @Test
+    public void allReadersGoOn() {
+        List<byte[]> chunks = chunks(300);
+        ArbitraryDataChunkRequestOrder order = ArbitraryDataChunkRequestOrder.fromMetadata(METADATA58, chunks).withReaders(List.of(200, 20));
+
+        // In turns, the latest one first
+        List<Integer> both = new ArrayList<>(List.of(200));
+        for (int i = 0; i < 39; i++) {
+            both.addAll(List.of(200 + i + 1, 20 + i));
+        }
+        both.add(59);
+        assertEquals(expected(chunks, both, range(0, 20), range(60, 200), range(240, 299)), sorted(order, chunks));
+
+        // Near each other, no chunk is lost
+        order = order.withReaders(List.of(200, 203));
+        assertEquals(expected(chunks, List.of(200, 201, 203, 202, 204, 205, 206, 207), range(208, 243), range(0, 200), range(243, 299)),
+                sorted(order, chunks));
+    }
+
+    @Test
+    public void manyJumpsDontLeaveManyWindows() {
+        List<byte[]> chunks = chunks(1000);
+        List<Integer> readers = IntStream.range(0, 10).mapToObj(i -> 900 - 90 * i).collect(Collectors.toList());
+        ArbitraryDataChunkRequestOrder order = ArbitraryDataChunkRequestOrder.fromMetadata(METADATA58, chunks).withReaders(readers);
+        List<String> items = sorted(order, chunks);
+
+        // The latest one gets on nearly as if it was the only one
+        assertEquals(expected(chunks, List.of(900, 901, 810, 902, 811, 720, 903, 812, 630)), items.subList(0, 11));
+        // The window of the one before it is still there. The others may be players too, but only get their next chunk for now
+        List<String> beforeTheOthers = items.subList(2, 2 + 40 + 40 + 8);
+        for (int i = 0; i < 10; i++) {
+            List<String> window = hashes58(chunks.subList(readers.get(i), readers.get(i) + 40));
+            assertEquals(i < 2 ? 40 : 1, window.stream().filter(beforeTheOthers::contains).count());
+            assertTrue(beforeTheOthers.contains(window.get(0)));
+        }
+        // The rest of theirs comes then, before what nobody reads
+        assertEquals(expected(chunks, List.of(721, 631, 541, 451, 361, 271, 181, 91, 722)).subList(2, 11), items.subList(2 + 40 + 40 + 8, 2 + 40 + 40 + 8 + 9));
+        assertEquals(at(chunks, 0), items.get(2 + 10 * 40));
+    }
+
+    @Test
+    public void whoWaitsGetsMoreThanTheNextChunk() {
+        // Two play what is there already. They ask again and again, so they are always the latest
+        List<byte[]> chunks = chunks(300);
+        ArbitraryDataChunkRequestOrder order = ArbitraryDataChunkRequestOrder.fromMetadata(METADATA58, chunks).withReaders(List.of(200, 100, 50));
+        List<Integer> there = new ArrayList<>(range(100, 140));
+        there.addAll(range(200, 240));
+        List<String> missing = sorted(order, chunks);
+        missing.removeAll(there.stream().map(index -> at(chunks, index)).collect(Collectors.toList()));
+        assertEquals(expected(chunks, range(50, 90), range(0, 50), range(90, 100), range(140, 200), range(240, 299)), missing);
+
+        // What the two miss comes before all but its next chunk
+        missing.addAll(List.of(at(chunks, 139), at(chunks, 238)));
+        order.sort(missing, Function.identity());
+        assertEquals(expected(chunks, List.of(50, 238, 139, 51, 52)), missing.subList(0, 7));
+        assertTrue("Another peer is asked when one keeps it waiting", order.isSoon(at(chunks, 50)));
+    }
+
+    @Test
+    public void readersNearTheEndAndLastChunks() {
+        List<byte[]> chunks = chunks(60);
+        ArbitraryDataChunkRequestOrder order = ArbitraryDataChunkRequestOrder.fromMetadata(METADATA58, chunks)
+                .withEnd(4).withReaders(List.of(50));
+        assertEquals(expected(chunks, range(50, 59), range(0, 50)), sorted(order, chunks));
+        assertSame("The last chunks keep their place", order, order.withEnd(4));
+
+        order = order.withReaders(List.of(20));
+        assertEquals(expected(chunks, range(20, 59), range(0, 20)), sorted(order, chunks));
+        order = order.withReaders(List.of(10));
+        assertEquals(expected(chunks, range(10, 50), range(0, 6), List.of(58, 57, 56), range(6, 10), range(50, 56)), sorted(order, chunks));
+
+        // It reads the last chunk, or chunks that aren't known or come twice
+        order = order.withEnd(0);
+        assertEquals(sorted(order.withReaders(Collections.emptyList()), chunks), sorted(order.withReaders(List.of(59)), chunks));
+        chunks.set(31, null);
+        chunks.set(33, chunks.get(30));
+        order = ArbitraryDataChunkRequestOrder.fromMetadata(METADATA58, chunks).withReaders(List.of(30));
+        assertEquals(2, order.rank(at(chunks, 30)));
+        assertEquals(3, order.rank(at(chunks, 32)));
+        assertEquals(4, order.rank(at(chunks, 34)));
+    }
+
+    /** All in the order in which they are requested. */
+    private static List<String> sorted(ArbitraryDataChunkRequestOrder order, List<byte[]> chunks) {
+        List<String> items = new ArrayList<>(hashes58(chunks));
+        items.add(METADATA58);
+        Collections.shuffle(items, new Random(3));
+        order.sort(items, Function.identity());
+        return items;
+    }
+
+    private static List<Integer> range(int start, int end) {
+        return IntStream.range(start, end).boxed().collect(Collectors.toList());
+    }
+
+    /** The metadata and the last chunk, then these. */
+    @SafeVarargs
+    private static List<String> expected(List<byte[]> chunks, List<Integer>... parts) {
+        List<String> expected = new ArrayList<>(List.of(METADATA58, at(chunks, chunks.size() - 1)));
+        for (List<Integer> part : parts) {
+            part.forEach(index -> expected.add(at(chunks, index)));
+        }
+        return expected;
+    }
+
+    @Test
     public void moreLastChunksThanThereAre() {
         for (int count : new int[] {1, 2, 5, 6, 7, 8, 12}) {
             List<byte[]> chunks = chunks(count);

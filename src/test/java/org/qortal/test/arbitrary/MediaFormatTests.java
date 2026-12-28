@@ -51,6 +51,19 @@ public class MediaFormatTests {
     }
 
     @Test
+    public void testCompressedMedia() {
+        for (byte[] start : new byte[][] {box("ftyp", 32), bytes(0x1A45DFA3_01000000L), bytes(0xFFFB9064_00000000L), bytes(0xFFF15080_00000000L),
+                bytes("ID3....."), bytes("OggS...."), bytes("fLaC...."), bytes("FLV.....")}) {
+            assertTrue(new String(start, StandardCharsets.ISO_8859_1), MediaFormat.isCompressedMedia(start));
+        }
+        assertFalse("WAV", MediaFormat.isCompressedMedia(bytes("RIFF....WAVE")));
+        assertFalse("AVI", MediaFormat.isCompressedMedia(bytes("RIFF....AVI ")));
+        assertFalse("UTF-16", MediaFormat.isCompressedMedia(bytes(0xFFFE3100_0D000A00L)));
+        assertFalse("Text", MediaFormat.isCompressedMedia(bytes("<!DOCTYPE html>")));
+        assertFalse("Too short", MediaFormat.isCompressedMedia(bytes("OggS")));
+    }
+
+    @Test
     public void testIndexInFront() throws IOException {
         byte[] start = join(box("ftyp", 32), box("uuid", 40), box("moov", 3 * MIB), box("mdat", 100));
         long indexEnd = 32 + 40 + 3 * MIB;

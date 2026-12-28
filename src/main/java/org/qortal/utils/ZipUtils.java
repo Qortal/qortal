@@ -38,12 +38,17 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.file.Paths;
 import java.security.InvalidAlgorithmParameterException;
 import java.security.InvalidKeyException;
 import java.security.NoSuchAlgorithmException;
 import javax.crypto.NoSuchPaddingException;
+import java.util.zip.CRC32;
+import java.util.zip.CheckedInputStream;
 import java.util.zip.ZipEntry;
+import java.util.zip.ZipException;
 import java.util.zip.ZipInputStream;
 import java.util.zip.ZipOutputStream;
 
@@ -101,6 +106,41 @@ public class ZipUtils {
             zipOut.write(bytes, 0, length);
         }
         fis.close();
+    }
+
+    /**
+     * The same for a single file that is compressed already, like most video and audio: it is stored in the zip as it is.
+     * That saves time, and any part of it can be read without what comes before it.
+     *
+     * @throws IOException If zipping fails, or the file changes meanwhile
+     */
+    public static void zipStored(String sourcePath, String destFilePath, String enclosingFolderName) throws IOException, InterruptedException {
+        if (Controller.isStopping()) {
+            throw new InterruptedException("Controller is stopping");
+        }
+
+        File sourceFile = new File(sourcePath);
+        ZipEntry fileEntry = new ZipEntry(enclosingFolderName + "/" + sourceFile.getName());
+        fileEntry.setMethod(ZipEntry.STORED);
+        // Size and checksum come before the content, so the file is read twice
+        CRC32 crc = new CRC32();
+        try (InputStream in = new CheckedInputStream(new FileInputStream(sourceFile), crc)) {
+            fileEntry.setSize(in.transferTo(OutputStream.nullOutputStream()));
+        }
+        fileEntry.setCrc(crc.getValue());
+
+        try (InputStream in = new FileInputStream(sourceFile);
+             FileOutputStream fileOutputStream = new FileOutputStream(destFilePath);
+             ZipOutputStream zipOut = new ZipOutputStream(fileOutputStream)) {
+            zipOut.putNextEntry(new ZipEntry(enclosingFolderName + "/"));
+            zipOut.closeEntry();
+            zipOut.putNextEntry(fileEntry);
+            in.transferTo(zipOut);
+            // Throws an exception if size or checksum are wrong
+            zipOut.closeEntry();
+        } catch (ZipException e) {
+            throw new IOException("The file was changed while it was zipped", e);
+        }
     }
 
     /**

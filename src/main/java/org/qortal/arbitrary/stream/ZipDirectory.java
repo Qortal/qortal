@@ -16,9 +16,9 @@ import java.util.Arrays;
 import java.util.zip.ZipEntry;
 
 /**
- * What the end of a published zip tells about the file in it. Only the exact form that ZipUtils.zip() writes for
- * a single file is accepted (the entry "data/", then the file), so that we never unpack anything else than the
- * build, which doesn't look at the directory.
+ * What the end of a published zip tells about the file in it. Only the exact forms that ZipUtils writes for a single
+ * file are accepted (the entry "data/", then the file, deflated or stored as it is), so that we never unpack anything
+ * else than the build, which doesn't look at the directory.
  */
 public class ZipDirectory {
 
@@ -34,12 +34,18 @@ public class ZipDirectory {
     final long size;
     final long packedSize;
     final long crc;
+    /** Whether the file is in the zip as it is. */
+    final boolean isStored;
+    /** Where the packed file ends in the zip. */
+    final long packedEnd;
 
-    private ZipDirectory(String name, long size, long packedSize, long crc) {
+    private ZipDirectory(String name, long size, long packedSize, long crc, boolean isStored, long packedEnd) {
         this.name = name;
         this.size = size;
         this.packedSize = packedSize;
         this.crc = crc;
+        this.isStored = isStored;
+        this.packedEnd = packedEnd;
     }
 
     /**
@@ -109,19 +115,29 @@ public class ZipDirectory {
         check(zip.getInt(folderEntry) == ZipEntry.CENSIG
                 && fileEntry + ZipEntry.CENHDR + nameLength == endRecord, "not one file in a folder");
 
-        // The build uses the data descriptor instead, which is right before the directory
-        int descriptor = folderEntry - ZipEntry.EXTHDR;
-        check(zip.getInt(descriptor) == ZipEntry.EXTSIG
-                && unsignedInt(zip, descriptor + ZipEntry.EXTCRC) == crc
-                && unsignedInt(zip, descriptor + ZipEntry.EXTSIZ) == packedSize
-                && unsignedInt(zip, descriptor + ZipEntry.EXTLEN) == size,
-                "directory and data descriptor differ");
-        check(FOLDER_ENTRY_LENGTH + ZipEntry.LOCHDR + nameLength + packedSize == offset + descriptor, "more than one file");
+        boolean isStored = zip.getShort(fileEntry + ZipEntry.CENHOW) == ZipEntry.STORED;
+        int packedEnd = folderEntry;
+        if (isStored) {
+            // The build uses the header of the file instead, which ZipMediaDecoder compares with this
+            check(packedSize == size, "stored with another size");
+        } else {
+            // The build uses the data descriptor instead, which is right before the directory
+            int descriptor = folderEntry - ZipEntry.EXTHDR;
+            check(zip.getInt(descriptor) == ZipEntry.EXTSIG
+                    && unsignedInt(zip, descriptor + ZipEntry.EXTCRC) == crc
+                    && unsignedInt(zip, descriptor + ZipEntry.EXTSIZ) == packedSize
+                    && unsignedInt(zip, descriptor + ZipEntry.EXTLEN) == size,
+                    "directory and data descriptor differ");
+            packedEnd = descriptor;
+        }
+        check(FOLDER_ENTRY_LENGTH + ZipEntry.LOCHDR + nameLength + packedSize == offset + packedEnd, "more than one file");
         check(size > 0 && size <= encryptedSize * MAX_SIZE_RATIO, "file of " + size + " bytes");
 
         String name = new String(bytes, fileEntry + ZipEntry.CENHDR, nameLength, StandardCharsets.UTF_8);
+        // Or the name before the file could be a longer one, and the file start later than its end tells
+        check(name.getBytes(StandardCharsets.UTF_8).length == nameLength, "name isn't UTF-8");
         check(name.startsWith(FOLDER) && name.length() > FOLDER.length() && name.indexOf('/', FOLDER.length()) < 0, "not one file in a folder");
-        return new ZipDirectory(name, size, packedSize, crc);
+        return new ZipDirectory(name, size, packedSize, crc, isStored, offset + packedEnd);
     }
 
     private static long unsignedInt(ByteBuffer zip, int index) {
@@ -138,9 +154,9 @@ public class ZipDirectory {
         return this.size;
     }
 
-    /** Where the packed file ends in the zip. */
-    long getPackedEnd() {
-        return FOLDER_ENTRY_LENGTH + ZipEntry.LOCHDR + this.name.getBytes(StandardCharsets.UTF_8).length + this.packedSize;
+    /** Whether the file is in the zip as it is, so that every byte of it has its place there. */
+    public boolean isStored() {
+        return this.isStored;
     }
 
     /** The file that the build makes if it unpacks the zip into this folder. */

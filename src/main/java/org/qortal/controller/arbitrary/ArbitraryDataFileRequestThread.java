@@ -1094,7 +1094,8 @@ public class ArbitraryDataFileRequestThread {
      * METADATA_WAIT_MS at most. A single data file needs no order, so it doesn't wait, and
      * resources without metadata have nothing else. Those that aren't wanted in file order don't wait
      * either, and keep the order they have. While somebody waits to play it, only the first ones are
-     * requested until the first chunk tells whether the last ones are needed as well.
+     * requested until the first chunk tells whether the last ones are needed as well. What players that
+     * have jumped ahead need next comes before the others.
      * Hashes that aren't part of the resource are dropped from the batch.
      */
     private void applyRequestOrder(SignatureBatch batch, ArbitraryTransactionData transactionData,
@@ -1164,7 +1165,8 @@ public class ArbitraryDataFileRequestThread {
             int endCount = ArbitraryDataStreamManager.getInstance().getWantedEndChunkCount(batch.signature58);
             Long now = NTP.getTime();
             if (endCount >= 0) {
-                order = order.withEnd(endCount);
+                order = order.withEnd(endCount)
+                        .withReaders(ArbitraryDataStreamManager.getInstance().getReadChunks(batch.signature58));
                 batch.requestOrder = order;
             } else if (now != null && now - batch.firstSeenTime <= PLAYER_METADATA_WAIT_MS) {
                 // Somebody wants to play it, and the first chunk will tell what is needed for that: don't fill the
