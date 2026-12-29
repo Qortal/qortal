@@ -451,6 +451,16 @@ let res = await qortalRequest({
 });
 ```
 
+A file of the service VIDEO or AUDIO can be played before all of it is downloaded, if the node has `qdnStreamingEnabled` set to `true` in its settings (it is `false` by default):
+- Start the download with a request to `/arbitrary/{service}/{name}/{identifier}?async=true`, not with `build: true`. Ignore the answer: it is an error (404) until the file is ready.
+- Once `status` is `READY` or `streamable` is `true`, load `/arbitrary/{service}/{name}/{identifier}`, without `async`, in a `<video>` or `<audio>` element. Don't change its `src` after that.
+- `streamable` is `false` or missing if the file can't be played yet, or isn't streamed at all. Then wait for `READY`.
+- While `streamable` is `false`, `localStartChunkCount` is how many of the chunks that a player needs to start are there already, and `totalStartChunkCount` about how many it needs. Both are missing until that is known.
+- `loadedParts` lists the parts that can be played without waiting for the download, e.g. for a player's timeline: `[{"from": 0, "to": 12.5}]`, in percent of the file. It is missing until that is known, and once `status` is `READY`, as all of the file is there then. The node fetches the rest by itself, also while nothing plays.
+- A video or song published with the service FILE can be played like this too. As most of these files are something else, the node starts only once a player asks for it: load it in the `<video>` or `<audio>` element at once, without waiting for `streamable`.
+
+Videos and songs that are already compressed (e.g. MP4 or MP3) are published without compressing them again, if their service is VIDEO, AUDIO or FILE. So a player that jumps ahead in them only waits for the chunks at that place.
+
 ### Get QDN resource properties
 ```
 let res = await qortalRequest({

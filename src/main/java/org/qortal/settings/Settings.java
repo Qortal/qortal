@@ -436,6 +436,9 @@ public class Settings {
 	/** Whether to serve QDN data without authentication */
 	private boolean qdnAuthBypassEnabled = true;
 
+	/** Whether to serve videos and audio files while they are still being downloaded */
+	private boolean qdnStreamingEnabled = false;
+
 	/** Limit threads per message type */
 	private Set<ThreadLimit> maxThreadsPerMessageType = new HashSet<>();
 
@@ -1516,6 +1519,10 @@ public class Settings {
 			return true;
 		}
 		return this.qdnAuthBypassEnabled;
+	}
+
+	public boolean isQdnStreamingEnabled() {
+		return this.qdnStreamingEnabled;
 	}
 
 	public Integer getMaxThreadsForMessageType(MessageType messageType) {

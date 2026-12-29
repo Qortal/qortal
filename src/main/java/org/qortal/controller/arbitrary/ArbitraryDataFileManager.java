@@ -106,23 +106,14 @@ public class ArbitraryDataFileManager extends Thread {
     private final Map<String, Long> invalidHashCooldowns = new ConcurrentHashMap<>();
     private static final long INVALID_HASH_COOLDOWN_MS = 10 * 60 * 1000L; // 10 minutes
 
-    /** Signatures we recently finished fetching (all chunks done). Used to skip late file_list responses. TTL 2 mins; cleaned on read and at shutdown. */
+    /** Signatures we recently finished fetching (all chunks done, or cancelled). Used to skip late file_list responses. TTL 2 mins; cleaned on read and at shutdown. */
     private final Map<String, Long> completedSignaturesWithTime = new ConcurrentHashMap<>();
     private static final long COMPLETED_SIGNATURE_TTL_MS = 12 * 1000L; // 12 seconds
 
-    /** In-flight request: hash58 -> (signature58, peerAddress). Cleared on receive or when cleanup expires the request. */
-    private final Map<String, InFlightRequestInfo> inFlightRequestsByHash = new ConcurrentHashMap<>();
+    /** The chunks we asked for: how many each peer gets at a time, and when a request counts as lost. */
+    private final ArbitraryDataChunkRequestTracker chunkRequests = new ArbitraryDataChunkRequestTracker();
     /** Peers we already tried for this chunk (timed out or in flight). Key: signature58 + "|" + hash58. Used to retry from another peer. */
     private final Map<String, Set<String>> triedPeersByChunk = new ConcurrentHashMap<>();
-
-    private static class InFlightRequestInfo {
-        final String signature58;
-        final String peerAddress;
-        InFlightRequestInfo(String signature58, String peerAddress) {
-            this.signature58 = signature58;
-            this.peerAddress = peerAddress;
-        }
-    }
 
     // Metadata hash by signature (signature58 -> entry). Populated when we have tx data at request time;
     // used in receivedArbitraryDataFile to avoid DB fetch for every chunk - only fetch when chunk is metadata.
@@ -768,10 +759,11 @@ public class ArbitraryDataFileManager extends Thread {
     }
 
     /**
-     * Records that we requested a chunk from a peer. Used so we can retry from a different peer on timeout.
+     * Records that we request a chunk from a peer. Used so we can retry from a different peer on timeout.
+     * Call it before the request is sent, as the answer may come at once.
      */
-    public void recordChunkRequested(String hash58, String signature58, String peerAddress) {
-        inFlightRequestsByHash.put(hash58, new InFlightRequestInfo(signature58, peerAddress));
+    public void recordChunkRequested(String hash58, String signature58, String peerAddress, int messageId, long now) {
+        chunkRequests.onRequested(hash58, signature58, peerAddress, messageId, now);
         triedPeersByChunk.computeIfAbsent(signature58 + "|" + hash58, k -> ConcurrentHashMap.newKeySet()).add(peerAddress);
     }
 
@@ -779,8 +771,74 @@ public class ArbitraryDataFileManager extends Thread {
      * Clears in-flight and tried state when we successfully receive the chunk.
      */
     public void clearChunkReceived(String hash58, String signature58) {
-        inFlightRequestsByHash.remove(hash58);
+        chunkRequests.forget(hash58);
+        arbitraryDataFileRequests.remove(hash58);
         triedPeersByChunk.remove(signature58 + "|" + hash58);
+    }
+
+    /**
+     * Forgets the requests for a chunk that isn't wanted any more: an answer would be discarded.
+     */
+    public void forgetChunkRequest(String hash58) {
+        chunkRequests.forget(hash58);
+        arbitraryDataFileRequests.remove(hash58);
+        removeGuardTracking(hash58);
+    }
+
+    /**
+     * Forgets a chunk request that couldn't be sent. Another peer may have been asked too.
+     */
+    public void forgetChunkRequest(String hash58, String peerAddress) {
+        chunkRequests.forget(hash58, peerAddress);
+        if (!chunkRequests.isRequested(hash58)) {
+            arbitraryDataFileRequests.remove(hash58);
+            removeGuardTracking(hash58);
+        }
+    }
+
+    /**
+     * A peer answered that it doesn't have a file we asked it for: ask others at once.
+     */
+    public void onFileUnknown(Peer peer, int messageId) {
+        String hash58 = chunkRequests.onUnknown(messageId, peer.getPeerData().getAddress().toString());
+        if (hash58 == null) {
+            return; // Not about a chunk, or it came from another peer meanwhile
+        }
+        if (!chunkRequests.isRequested(hash58)) {
+            arbitraryDataFileRequests.remove(hash58);
+        }
+        ArbitraryDataFileRequestThread.getInstance().onChunkUnknown(hash58, peer);
+    }
+
+    /**
+     * A peer offers a chunk that it has itself: maybe we needn't wait for its answer to our last request.
+     */
+    public void onChunkOffered(String hash58, String signature58, String peerAddress, boolean wasRelay, boolean isForwarded, long now) {
+        if (chunkRequests.onOffered(hash58, signature58, peerAddress, wasRelay, isForwarded, now)) {
+            arbitraryDataFileRequests.remove(hash58);
+        }
+    }
+
+    /**
+     * Forgets that we tried this peer for this chunk, so it can be asked again.
+     */
+    public void clearTriedPeerForChunk(String signature58, String hash58, String peerAddress) {
+        Set<String> tried = triedPeersByChunk.get(signature58 + "|" + hash58);
+        if (tried != null) {
+            tried.remove(peerAddress);
+        }
+    }
+
+    /**
+     * A peer's connection is gone: it won't answer our open requests, so ask others at once.
+     */
+    public void onPeerDisconnected(Peer peer) {
+        List<String> lost = chunkRequests.onDisconnected(peer.getPeerData().getAddress().toString());
+        lost.forEach(arbitraryDataFileRequests::remove);
+    }
+
+    public ArbitraryDataChunkRequestTracker getChunkRequests() {
+        return chunkRequests;
     }
 
     /**
@@ -795,14 +853,20 @@ public class ArbitraryDataFileManager extends Thread {
      * Clears tried-peers state for a signature when its batch is removed (prevents memory leak).
      */
     public void clearTriedPeersForSignature(String signature58) {
+        chunkRequests.forgetResource(signature58);
         String prefix = signature58 + "|";
         triedPeersByChunk.keySet().removeIf(k -> k != null && k.startsWith(prefix));
     }
 
 
-    /** Mark a signature as recently completed (all chunks done). Entries expire after 12 seconds and are removed on read or at shutdown. */
+    /** Mark a signature as recently completed (all chunks done, or cancelled). Entries expire after 12 seconds and are removed on read or at shutdown. */
     public void markSignatureCompleted(String signature58) {
         completedSignaturesWithTime.put(signature58, System.currentTimeMillis());
+    }
+
+    /** The resource is wanted (again): don't ignore the replies to this new search. */
+    public void clearSignatureCompleted(String signature58) {
+        completedSignaturesWithTime.remove(signature58);
     }
 
     /** True if this signature was recently completed (within TTL). Removes expired entry if found. */
@@ -822,17 +886,11 @@ public class ArbitraryDataFileManager extends Thread {
         if (now == null) {
             return;
         }
-        final long requestMinimumTimestamp = now - ArbitraryDataManager.getInstance().ARBITRARY_REQUEST_TIMEOUT;
-        // Always remove after timeout so chunk becomes re-requestable; don't block on queue state (avoids stuck IDLE)
-        arbitraryDataFileRequests.entrySet().removeIf(entry -> {
-            Long value = entry.getValue();
-            if (value == null || value < requestMinimumTimestamp) {
-                String hash58 = entry.getKey();
-                inFlightRequestsByHash.remove(hash58);
-                return true;
-            }
-            return false;
-        });
+        // Make the chunks requestable again whose request won't be answered any more
+        Long networkTime = NTP.getTime(); // The requests carry NTP time, the caller passes system time
+        if (networkTime != null) {
+            chunkRequests.removeLostRequests(networkTime).forEach(arbitraryDataFileRequests::remove);
+        }
 
         // Clean up validation guard map with longer timeout (3 minutes to handle slow networks)
         // This allows validation of chunks that arrive after the main map has been cleaned up
@@ -944,6 +1002,21 @@ public class ArbitraryDataFileManager extends Thread {
         
        
         
+        String peerAddress = peer.getPeerData().getAddress().toString();
+        // requestTime is that of the latest request, maybe to another peer: that doesn't tell how long this one took
+        Long peerRequestTime = chunkRequests.getRequestTime(hash58, peerAddress);
+        boolean isRequestedFromAnother = peerRequestTime == null && chunkRequests.isRequested(hash58);
+        if (peerRequestTime != null) {
+            requestTime = peerRequestTime;
+        }
+        Long receivedTime = NTP.getTime();
+        if (receivedTime != null) {
+            byte[] content = adf.getBytes();
+            boolean isFullChunk = content != null && content.length >= ArbitraryDataFile.CHUNK_SIZE;
+            chunkRequests.onReceived(hash58, Base58.encode(signature), peerAddress, isFullChunk, receivedTime);
+        }
+        // Only now: if the chunk is requested again meanwhile, its new request may lose this mark, and
+        // expires. The other way round the mark would stay for good
         arbitraryDataFileRequests.remove(hash58);
         LOGGER.trace(String.format("Removed hash %.8s from arbitraryDataFileRequests", hash58));
         
@@ -1135,7 +1208,9 @@ public class ArbitraryDataFileManager extends Thread {
             long roundTripTime = NTP.getTime() - requestTime;
             int typicalChunkSize = 512 * 1024; // Typical chunk size (~500KB)
             Long previousRTT = peer.getDownloadSpeedTracker().getLatestRoundTripTime();
-            peer.getDownloadSpeedTracker().addNewTimeMetric(typicalChunkSize, (int) roundTripTime);
+            if (!isRequestedFromAnother) {
+                peer.getDownloadSpeedTracker().addNewTimeMetric(typicalChunkSize, (int) roundTripTime);
+            }
             Long newRTT = peer.getDownloadSpeedTracker().getLatestRoundTripTime();
             if (previousRTT == null) {
                 LOGGER.debug("Chunk {} downloaded from {} in {}ms (new RTT measurement, avg={}ms)", 
@@ -1160,10 +1235,11 @@ public class ArbitraryDataFileManager extends Thread {
             // Clear in-flight/tried state and notify request thread to remove chunk from batch pending (enables retry on timeout)
             String signature58 = Base58.encode(signature);
             clearChunkReceived(hash58, signature58);
-            ArbitraryDataFileRequestThread.getInstance().onChunkReceived(signature58, hash58);
+            ArbitraryDataFileRequestThread.getInstance().onChunkReceived(signature58, hash58, peer);
             ArbitraryDataFileListManager.getInstance().onChunkReceived(signature58);
         } catch (DataException de) {
             LOGGER.error("FAILED to write hash chunk to disk!");
+            ArbitraryDataFileRequestThread.getInstance().onChunkUnsaved(Base58.encode(signature), hash58);
             // Clear fileContent even on save failure to free memory
             adf.clearFileContent();
             return;

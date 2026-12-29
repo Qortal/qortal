@@ -1750,6 +1750,11 @@ public class NetworkData {
             }
         }
 
+        if (peer.getConnectionEstablishedTime() > 0L) {
+            // It won't answer our chunk requests any more
+            ArbitraryDataFileManager.getInstance().onPeerDisconnected(peer);
+        }
+
         // Notify Controller
         Controller.getInstance().onPeerDisconnect(peer);
     }
@@ -1829,6 +1834,10 @@ public class NetworkData {
 
 			case ARBITRARY_DATA_FILE_LIST:
 				ArbitraryDataFileListManager.getInstance().onNetworkArbitraryDataFileListMessage(peer, message);
+				break;
+
+			case GENERIC_UNKNOWN:
+				ArbitraryDataFileManager.getInstance().onFileUnknown(peer, message.getId());
 				break;
 
 			case GET_ARBITRARY_DATA_FILE:

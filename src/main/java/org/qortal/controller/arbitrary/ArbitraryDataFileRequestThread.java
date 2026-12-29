@@ -1,26 +1,37 @@
 package org.qortal.controller.arbitrary;
 
+import java.io.IOException;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 import java.util.function.Function;
+import java.util.function.Predicate;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.qortal.arbitrary.ArbitraryDataFile;
+import org.qortal.arbitrary.metadata.ArbitraryDataTransactionMetadata;
+import org.qortal.arbitrary.misc.Service;
 import org.qortal.controller.Controller;
 import org.qortal.data.arbitrary.ArbitraryFileListResponseInfo;
 import org.qortal.data.network.PeerData;
@@ -40,6 +51,7 @@ import org.qortal.repository.RepositoryManager;
 import org.qortal.settings.Settings;
 import org.qortal.utils.ArbitraryTransactionUtils;
 import org.qortal.utils.Base58;
+import org.qortal.utils.ListUtils;
 import org.qortal.utils.NTP;
 
 public class ArbitraryDataFileRequestThread {
@@ -47,17 +59,24 @@ public class ArbitraryDataFileRequestThread {
     private static final Logger LOGGER = LogManager.getLogger(ArbitraryDataFileRequestThread.class);
 
     // Batching configuration
-    private static final int MAX_BATCH_SIZE = 40;        // Maximum chunks per batch
-    private static final int INITIAL_BATCH_SIZE = 10;    // Smaller first batch to avoid overloading bad peers
-    private static final long BATCH_RAMP_UP_MS = 5000L; // Use INITIAL_BATCH_SIZE until this many ms since fetch started
     private static final long BATCH_INTERVAL_MS = 2000L;  // Interval between batches
-    private static final long STALE_BATCH_TIMEOUT_MS = 300000L; // 5 minutes - remove batches that haven't completed
+    private static final long REFILL_DELAY_MS = 200L;     // Time from a chunk's arrival to the next requests
+    private static final long METADATA_WAIT_MS = 5000L;   // How long the other chunks wait for the metadata, and most of them for the first one
+    private static final long PLAYER_METADATA_WAIT_MS = 15000L; // The same if a player waits: without the metadata they are no use to it
+    private static final int MAX_EARLY_SEARCHES = 3;      // Per batch, for peers that have the start of the file
+    private static final long SEARCH_REPLIES_MS = 5000L;  // Few peers reply later to a search
+    private static final long STUCK_MS = 3000L;           // A peer that sent nothing for so long may not have it
+    private static final long SMALL_FILE_WAIT_MS = 6000L; // How long one waits behind the peer's other chunks before another peer is asked
+    private static final long STALE_BATCH_TIMEOUT_MS = 300000L; // 5 minutes - remove batches that no chunk arrives for
 
     // Inner class to track pending chunks with their available peers
     // Store PeerData instead of Peer to prevent memory leaks from stale Peer objects
     private static class PendingChunk {
         final ArbitraryFileListResponseInfo responseInfo;
         final List<PeerData> availablePeers;  // Store lightweight PeerData instead of heavy Peer objects
+        private final Set<String> holders = new HashSet<>();  // The peers that have it themselves, by getPeerKey(). The others are relays
+        volatile boolean isAskedInVain = false;  // From all connected peers that offered it
+        volatile boolean isUnsaved = false;  // It arrived, but can't be written
 
         PendingChunk(ArbitraryFileListResponseInfo responseInfo) {
             this.responseInfo = responseInfo;
@@ -66,31 +85,56 @@ public class ArbitraryDataFileRequestThread {
             this.availablePeers.add(responseInfo.getPeerData());
         }
 
-        synchronized void addPeer(Peer peer) {
+        /** @return whether it offered the chunk as a relay before, and has it itself now */
+        synchronized boolean addPeer(Peer peer, boolean isRelay) {
             PeerData peerData = peer.getPeerData();
+            boolean isNewHolder = !isRelay && holders.add(getPeerKey(peer));
             // Check if peer is already in the list (by PeerData)
             boolean alreadyAdded = availablePeers.stream()
                     .anyMatch(pd -> pd.equals(peerData));
             if (!alreadyAdded) {
                 availablePeers.add(peerData);
             }
+            if (!alreadyAdded || isNewHolder) {
+                isAskedInVain = false;  // Not from this one yet, or not since it has the chunk
+            }
+            return alreadyAdded && isNewHolder;
+        }
+
+        /** It doesn't have the chunk after all. It may offer it again. */
+        synchronized void removePeer(Peer peer) {
+            PeerData peerData = peer.getPeerData();
+            holders.remove(getPeerKey(peer));
+            availablePeers.removeIf(pd -> pd.equals(peerData));
         }
 
         synchronized List<PeerData> getAvailablePeerData() {
             return new ArrayList<>(availablePeers);
         }
 
+        synchronized boolean isRelay(Peer peer) {
+            return !holders.contains(getPeerKey(peer));
+        }
+
         // Resolve Peer objects on-demand from connected peers
-        // Filters out disconnected peers automatically and removes them from the list to prevent memory leaks
+        // Filters out disconnected peers, but keeps their (lightweight) data as they may come back
         synchronized List<Peer> getAvailablePeers(PeerList connectedPeers) {
-            // Remove disconnected peers from the list to prevent memory accumulation
-            availablePeers.removeIf(peerData -> connectedPeers.get(peerData) == null);
-            
-            // Return list of connected peers
             return availablePeers.stream()
                     .map(peerData -> connectedPeers.get(peerData))
-                    .filter(peer -> peer != null)  // Defensive check (shouldn't be needed after removeIf)
+                    .filter(peer -> peer != null)
+                    .distinct()  // A peer that came back may be listed with both its ports
                     .collect(Collectors.toList());
+        }
+    }
+
+    // What a peer has sent. Without the Peer, which may be gone long before the download ends
+    private static class Sender {
+        final boolean isDirect;
+        final int chunksReceived;
+
+        Sender(boolean isDirect, int chunksReceived) {
+            this.isDirect = isDirect;
+            this.chunksReceived = chunksReceived;
         }
     }
 
@@ -99,15 +143,20 @@ public class ArbitraryDataFileRequestThread {
         final String signature58;
         final long firstSeenTime;
         final Map<String, PendingChunk> pendingChunks = new ConcurrentHashMap<>();
-        int peerIndex = 0;  // Persists across batches for fair round-robin distribution
-        AtomicBoolean initialBatchSent = new AtomicBoolean(false);  // Track if initial batch has been sent
+        final Map<String, Sender> senders = new ConcurrentHashMap<>();  // Who sent chunks, by getPeerKey()
+        final AtomicBoolean isRefillScheduled = new AtomicBoolean(false);
+        boolean isRepeatNext = true;  // Whether the next request may be for a chunk that was asked for in vain
+        int earlySearches = 0;  // Only the batch scheduler uses it
         volatile ArbitraryTransactionData transactionData = null;  // Cached transaction data to avoid repeated DB fetches
+        volatile ArbitraryDataChunkRequestOrder requestOrder = null;  // File order of the chunks, read once the metadata file is on disk
         volatile long lastUpdatedTime;  // Track when chunks were last added/modified
+        volatile long lastReceivedTime;  // When the last chunk arrived, or the batch was created
 
         SignatureBatch(String signature58, long firstSeenTime) {
             this.signature58 = signature58;
             this.firstSeenTime = firstSeenTime;
             this.lastUpdatedTime = firstSeenTime;  // Initialize to creation time
+            this.lastReceivedTime = firstSeenTime;
         }
     }
 
@@ -131,14 +180,110 @@ public class ArbitraryDataFileRequestThread {
         return INSTANCE;
     }
 
+    /** Whether peers have offered chunks of it, and we are asking them. */
+    public boolean isDownloading(String signature58) {
+        return signatureBatches.containsKey(signature58);
+    }
+
+    /** Whether a chunk of it has arrived since then, or its download has begun. */
+    public boolean hasReceivedSince(String signature58, long time) {
+        SignatureBatch batch = signatureBatches.get(signature58);
+        return batch != null && batch.lastReceivedTime > time;
+    }
+
     /**
      * Called when a chunk is successfully received and saved. Removes the chunk from the batch's
-     * pending set so it is no longer retried. Called from ArbitraryDataFileManager.receivedArbitraryDataFile.
+     * pending set so it is no longer retried, and asks for the next ones soon.
+     * Called from ArbitraryDataFileManager.receivedArbitraryDataFile.
      */
-    public void onChunkReceived(String signature58, String hash58) {
+    public void onChunkReceived(String signature58, String hash58, Peer peer) {
         SignatureBatch batch = signatureBatches.get(signature58);
         if (batch != null) {
-            batch.pendingChunks.remove(hash58);
+            PendingChunk chunk = batch.pendingChunks.remove(hash58);
+            if (chunk != null) {
+                batch.senders.merge(getPeerKey(peer), new Sender(!chunk.isRelay(peer), 1), (sender, last) ->
+                        new Sender(sender.isDirect || last.isDirect, sender.chunksReceived + 1));
+            }
+            Long now = NTP.getTime();
+            if (now != null) {
+                batch.lastReceivedTime = now;
+            }
+            scheduleRefill(batch);
+        }
+    }
+
+    /**
+     * Called when a peer answered that it doesn't have a chunk it had offered: it isn't asked for that
+     * one again unless it offers it again, and another peer is asked soon.
+     */
+    public void onChunkUnknown(String hash58, Peer peer) {
+        for (SignatureBatch batch : signatureBatches.values()) {
+            PendingChunk chunk = batch.pendingChunks.get(hash58);
+            if (chunk != null) {
+                chunk.removePeer(peer);
+                scheduleRefill(batch);
+            }
+        }
+    }
+
+    /** Called when a chunk arrived but can't be saved: each peer sends it at most once more for each offer. */
+    public void onChunkUnsaved(String signature58, String hash58) {
+        SignatureBatch batch = signatureBatches.get(signature58);
+        PendingChunk chunk = batch != null ? batch.pendingChunks.get(hash58) : null;
+        if (chunk != null) {
+            chunk.isUnsaved = true;
+        }
+    }
+
+    /** The peer that sent a chunk can take another request: don't let it wait for the next batch run. */
+    private void scheduleRefill(SignatureBatch batch) {
+        if (batch.pendingChunks.isEmpty() || !batch.isRefillScheduled.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            batchScheduler.schedule(() -> {
+                batch.isRefillScheduled.set(false);
+                try {
+                    if (signatureBatches.get(batch.signature58) == batch) {
+                        sendBatchForSignature(batch, ArbitraryDataFileManager.getInstance(), null);
+                    }
+                } catch (Exception e) {
+                    LOGGER.error("Error requesting more chunks of {}: {}", batch.signature58, e.getMessage(), e);
+                }
+            }, REFILL_DELAY_MS, TimeUnit.MILLISECONDS);
+        } catch (RejectedExecutionException e) {
+            LOGGER.debug("Not requesting more chunks of {}: shutting down", batch.signature58);
+        }
+    }
+
+    /**
+     * Stops a download whose data isn't wanted any more (deleted, or its name is blocked): what we
+     * already asked for isn't saved.
+     */
+    public void cancelDownload(String signature58) {
+        ArbitraryDataStreamManager.getInstance().cancel(signature58);  // First, as it searches for missing chunks
+
+        ArbitraryDataFileManager adfm = ArbitraryDataFileManager.getInstance();
+        ArbitraryDataFileListManager.getInstance().deleteFileListRequestsForSignature(signature58);
+        adfm.markSignatureCompleted(signature58);  // So that late replies don't start it again
+
+        SignatureBatch batch = signatureBatches.remove(signature58);
+        if (batch != null) {
+            synchronized (batch) {
+                forgetRequests(batch, adfm);
+                // It may have searched again until just now
+                ArbitraryDataFileListManager.getInstance().deleteFileListRequestsForSignature(signature58);
+                adfm.markSignatureCompleted(signature58);
+            }
+            adfm.clearTriedPeersForSignature(signature58);
+        }
+    }
+
+    /** What was asked for already isn't saved then. */
+    private static void forgetRequests(SignatureBatch batch, ArbitraryDataFileManager adfm) {
+        synchronized (batch) {
+            batch.pendingChunks.keySet().forEach(adfm::forgetChunkRequest);
+            batch.pendingChunks.clear();
         }
     }
 
@@ -264,11 +409,6 @@ public class ArbitraryDataFileRequestThread {
                 }
             }
 
-            // Skip if already requesting, but don't remove, as we might want to retry later
-            if (arbitraryDataFileManager.arbitraryDataFileRequests.containsKey(responseInfo.getHash58())) {
-                continue;
-            }
-
              // Decode signature once per unique signature58 (many responses share the same signature)
              byte[] signature = decodedSignatureBySignature58.computeIfAbsent(responseInfo.getSignature58(), k -> Base58.decode(k));
 
@@ -357,16 +497,20 @@ public class ArbitraryDataFileRequestThread {
                             
                             if (peer != null) {
                                 // Mark as requesting atomically
-                                Long prev = arbitraryDataFileManager.arbitraryDataFileRequests.putIfAbsent(
-                                    metadataHash58, NTP.getTime());
+                                String peerAddress = peer.getPeerData().getAddress().toString();
+                                Long prev = arbitraryDataFileManager.arbitraryDataFileRequests.putIfAbsent(metadataHash58, now);
                                 
                                 if (prev == null) {
                                     // We won the race - send request NOW
                                     arbitraryDataFileManager.addGuardTracking(metadataHash58);
+                                    // So a retry from the batch asks another peer
+                                    int messageId = newMessageId();
+                                    arbitraryDataFileManager.recordChunkRequested(metadataHash58, signature58, peerAddress, messageId, now);
                                     
                                     try {
                                         GetArbitraryDataFileMessage message = new GetArbitraryDataFileMessage(
                                             data.getSignature(), metadataHash);
+                                        message.setId(messageId);
                                         // Queue message through PeerSendManager (same as batch system)
                                         PeerSendManagement.getInstance().getOrCreateSendManager(peer, true)
                                             .queueMessage(message, metadataHash58);
@@ -374,17 +518,17 @@ public class ArbitraryDataFileRequestThread {
                                         LOGGER.error("Failed to queue immediate metadata request for hash {}: {}", 
                                             metadataHash58, e.getMessage());
                                         // Remove from request tracking since we failed to send
-                                        arbitraryDataFileManager.arbitraryDataFileRequests.remove(metadataHash58);
-                                        arbitraryDataFileManager.removeGuardTracking(metadataHash58);
+                                        arbitraryDataFileManager.forgetChunkRequest(metadataHash58, peerAddress);
                                     }
                                 }
                             }
                         }
                     }
                     
-                    // Remove metadata from response list so it's not added to batch
-                    responseInfoList.remove(0);
-                    
+                    // The metadata stays in the response list: the batch keeps it with every peer that
+                    // offered it, so a lost reply is asked again from another peer. The chunks of
+                    // a video or audio file wait for it (see applyRequestOrder).
+
                 } catch (DataException e) {
                     LOGGER.warn("Error checking/requesting metadata file for {}: {}", signature58, e.getMessage());
                     // Continue anyway - let it go through normal batching if immediate send failed
@@ -411,9 +555,6 @@ public class ArbitraryDataFileRequestThread {
                 if (batch.transactionData == null && data != null) {
                     batch.transactionData = data;
                 }
-
-                // Track if this is a newly created batch (pendingChunks will be empty if so)
-                boolean isNewBatch = batch.pendingChunks.isEmpty();
 
                 // Add chunks to batch, tracking peer availability
                 for( ArbitraryFileListResponseInfo responseInfo : responseInfoList) {
@@ -443,24 +584,30 @@ public class ArbitraryDataFileRequestThread {
                     final Peer finalPeer = peer;
 
                     String fileHash = responseInfo.getHash58();
+                    String peerAddress = finalPeer.getPeerData().getAddress().toString();
+                    // It doesn't have the chunk itself (or we can't connect to the peer that does)
+                    boolean isRelay = !Boolean.TRUE.equals(responseInfo.isDirectConnectable())
+                            && responseInfo.getRequestHops() != null && responseInfo.getRequestHops() > 0;
                     
                     // IMPORTANT: Check if hash is already in batch FIRST - this allows adding multiple peers
                     // to chunks that are waiting to be sent, even if they're also being requested
                     if (batch.pendingChunks.containsKey(fileHash)) {
                         // Hash is already in batch - add this peer as available source, but don't process it again
                         PendingChunk existingChunk = batch.pendingChunks.get(fileHash);
-                        existingChunk.addPeer(finalPeer);
+                        boolean wasRelay = existingChunk != null && existingChunk.addPeer(finalPeer, isRelay);
+                        if (!isRelay) {
+                            boolean isForwarded = responseInfo.getRequestHops() == null || responseInfo.getRequestHops() > 0;
+                            arbitraryDataFileManager.onChunkOffered(fileHash, signature58, peerAddress, wasRelay, isForwarded, now);
+                        }
+                        // It offers the chunk (again), so it can be asked (again), unless we are waiting for its answer
+                        if (!arbitraryDataFileManager.getChunkRequests().isRequested(fileHash, peerAddress)) {
+                            arbitraryDataFileManager.clearTriedPeerForChunk(signature58, fileHash, peerAddress);
+                        }
                         batch.lastUpdatedTime = System.currentTimeMillis();  // Update timestamp
                      
                         continue; // Skip - don't let it get sent again
                     }
                     
-                    // Skip if already requesting (not in batch, but already sent/queued from a previous batch)
-                    if (arbitraryDataFileManager.arbitraryDataFileRequests.containsKey(fileHash)) {
-                        LOGGER.trace("Already requesting hash {} from another peer, skipping peer {}", fileHash, peer);
-                        continue;
-                    }
-
                     // Skip if file already exists on disk - no need to request it
                     try {
                         byte[] fileHashBytes = Base58.decode(fileHash);
@@ -520,25 +667,22 @@ public class ArbitraryDataFileRequestThread {
                     });
                     
                     // Add this peer as an available source for this chunk
-                    pendingChunk.addPeer(finalPeer);
+                    pendingChunk.addPeer(finalPeer, isRelay);
                     
                     LOGGER.trace("[PEER_ADD_NEW] Added hash {} to batch for signature {} with peer {} (new chunk)", fileHash, signature58, peer);
                 }
 
-                // If this is a new batch, send initial batch immediately
-                // The global scheduler will handle incremental batches
-                // Only send initial batch if batch was empty when we started (isNewBatch)
-                // This ensures the initial batch represents a coherent first wave
-                if (isNewBatch && batch.initialBatchSent.compareAndSet(false, true)) {
-                    if (!batch.pendingChunks.isEmpty()) {
-                        LOGGER.trace("Sending initial batch for signature {} with {} chunks", signature58, batch.pendingChunks.size());
-                        sendBatchForSignature(batch, INITIAL_BATCH_SIZE, arbitraryDataFileManager, true, null);
-                    } else {
-                        // If no chunks yet, reset the flag so it can be sent later
-                        batch.initialBatchSent.set(false);
-                    }
+                if (arbitraryDataFileManager.isSignatureRecentlyCompleted(signature58)
+                        && !isOnDisk(Base58.encode(data.getData()), data.getSignature())) {
+                    // Deleted or blocked meanwhile: cancelDownload() may have come before there was a batch
+                    signatureBatches.remove(signature58, batch);
+                    forgetRequests(batch, arbitraryDataFileManager);
+                    arbitraryDataFileManager.clearTriedPeersForSignature(signature58);
+                    continue;
                 }
 
+                // Ask at once, the global scheduler handles the rest
+                sendBatchForSignature(batch, arbitraryDataFileManager, null);
               
             }
 
@@ -592,24 +736,23 @@ public class ArbitraryDataFileRequestThread {
         public final boolean isDirect;
         /** Number of chunks this peer has available for this request. */
         public final int chunksAvailable;
+        /** Number of chunks this peer has sent for this request. */
+        public final int chunksReceived;
         
-        public PeerDetails(Peer peer, boolean isDirect) {
-            this(peer, isDirect, 1);
-        }
-        
-        public PeerDetails(Peer peer, boolean isDirect, int chunksAvailable) {
+        public PeerDetails(Peer peer, boolean isDirect, int chunksAvailable, int chunksReceived) {
             this.peer = peer;
             this.isDirect = isDirect;
             this.chunksAvailable = chunksAvailable;
+            this.chunksReceived = chunksReceived;
         }
     }
 
     /**
      * Get detailed peer information for a file request by signature.
      * @param signature58 Base58-encoded transaction signature
-     * @return Map of unique peers with their details, or null if no active batch
+     * @return Details of the unique peers, or null if no active batch
      */
-    public Map<PeerData, PeerDetails> getDetailedPeersForSignature(String signature58) {
+    public Collection<PeerDetails> getDetailedPeersForSignature(String signature58) {
         SignatureBatch batch = signatureBatches.get(signature58);
         if (batch == null) {
             return null; // No active batch for this signature
@@ -617,42 +760,32 @@ public class ArbitraryDataFileRequestThread {
         
         PeerList connectedPeers = NetworkData.getInstance().getImmutableHandshakedPeers();
         
-        // Track unique peers with their details
-        Map<PeerData, PeerDetails> peerDetailsMap = new HashMap<>();
-        
-        for (PendingChunk chunk : batch.pendingChunks.values()) {
-            List<Peer> availablePeers = chunk.getAvailablePeers(connectedPeers);
-            
-            // Get isDirect from the chunk's responseInfo
-            boolean isDirect = chunk.responseInfo.isDirectConnectable() != null 
-                && chunk.responseInfo.isDirectConnectable();
-            Integer requestHops = chunk.responseInfo.getRequestHops();
-            if (requestHops != null && requestHops == 0) {
-                isDirect = true;
-            }
-            
-            // Make isDirect effectively final for lambda
-            final boolean isDirectFinal = isDirect;
-            
-            for (Peer peer : availablePeers) {
-                PeerData peerData = peer.getPeerData();
-                
-                // Make peer effectively final for lambda
-                final Peer finalPeer = peer;
-                
-                // Only add if not already present (or merge isDirect and count chunks)
-                peerDetailsMap.compute(peerData, (key, existing) -> {
-                    if (existing != null) {
-                        // Merge: if ANY chunk is direct, mark as direct; sum chunk count
-                        return new PeerDetails(finalPeer, existing.isDirect || isDirectFinal, existing.chunksAvailable + 1);
-                    } else {
-                        return new PeerDetails(finalPeer, isDirectFinal, 1);
-                    }
-                });
+        // Track unique peers with their details, also those that have sent all they had
+        Map<String, PeerDetails> peerDetailsMap = new HashMap<>();
+        for (Peer peer : connectedPeers) {
+            Sender sender = batch.senders.get(getPeerKey(peer));
+            if (sender != null) {
+                peerDetailsMap.put(getPeerKey(peer), new PeerDetails(peer, sender.isDirect, 0, sender.chunksReceived));
             }
         }
         
-        return peerDetailsMap;
+        for (PendingChunk chunk : batch.pendingChunks.values()) {
+            for (Peer peer : chunk.getAvailablePeers(connectedPeers)) {
+                boolean isDirect = !chunk.isRelay(peer);
+                peerDetailsMap.merge(getPeerKey(peer), new PeerDetails(peer, isDirect, 1, 0),
+                        // If ANY chunk is direct, mark as direct; sum chunk count
+                        (existing, more) -> new PeerDetails(peer, existing.isDirect || more.isDirect,
+                                existing.chunksAvailable + 1, existing.chunksReceived));
+            }
+        }
+        
+        return peerDetailsMap.values();
+    }
+
+    /** The same after a peer came back. */
+    private static String getPeerKey(Peer peer) {
+        String nodeId = peer.getPeersNodeId();
+        return nodeId != null ? nodeId : peer.toString();
     }
 
     /**
@@ -677,29 +810,39 @@ public class ArbitraryDataFileRequestThread {
                 Map.Entry<String, SignatureBatch> entry = iterator.next();
                 SignatureBatch batch = entry.getValue();
                 
-                long elapsed = now - batch.firstSeenTime;
+                if (batch.transactionData != null && ListUtils.isNameBlocked(batch.transactionData.getName())) {
+                    cancelDownload(batch.signature58);
+                    continue;
+                }
+
+                long elapsed = now - batch.lastReceivedTime;
                 
-                // Remove stale batches that have been around too long (prevents memory leak from stuck chunks)
+                // Remove stale batches that no chunk arrived for in a long time (prevents memory leak from stuck chunks)
                 if (elapsed > STALE_BATCH_TIMEOUT_MS) {
                     int remainingChunks = batch.pendingChunks.size();
                     ArbitraryDataFileManager.getInstance().clearTriedPeersForSignature(batch.signature58);
                     iterator.remove();
-                    LOGGER.warn("Removed stale batch for signature {} (age: {}s, {} chunks remaining)", 
+                    LOGGER.debug("Removed stale batch for signature {} (last chunk: {}s ago, {} chunks remaining)",
                                 batch.signature58, elapsed / 1000, remainingChunks);
                     continue;
                 }
                 
-                // Count remaining chunks (chunks removed on receive via onChunkReceived, or when no peer available)
+                // Count remaining chunks (chunks removed on receive via onChunkReceived)
                 int remainingChunks = batch.pendingChunks.size();
                 
-                LOGGER.trace("Signature {}: {} chunks remaining to request (elapsed: {}s)", 
+                LOGGER.trace("Signature {}: {} chunks remaining (last chunk: {}s ago)",
                             batch.signature58, remainingChunks, elapsed / 1000);
                 
                 if (remainingChunks == 0) {
                     // Only remove if batch has been idle for at least 5 seconds
                     // This prevents race condition where chunks are added right after we check
                     long idleTime = now - batch.lastUpdatedTime;
-                    if (idleTime > 5000) {  // 5 seconds
+                    if (batch.requestOrder == null) {
+                        // The metadata came last: this reads the order, to see what nobody offered yet
+                        sendBatchForSignature(batch, ArbitraryDataFileManager.getInstance(), connectedPeers);
+                    }
+                    boolean isStuck = searchAgainIfStuck(batch, ArbitraryDataFileManager.getInstance(), connectedPeers, now);
+                    if (idleTime > 5000 && !isStuck) {  // 5 seconds
                         ArbitraryDataFileManager.getInstance().clearTriedPeersForSignature(batch.signature58);
                         iterator.remove();
                         LOGGER.trace("Removed completed batch for signature {} (all chunks requested, idle for {}ms)", 
@@ -709,14 +852,12 @@ public class ArbitraryDataFileRequestThread {
                                      batch.signature58, idleTime);
                     }
                 } else {
-                    // Send incremental batch (normal operation). Use smaller batch until ramp-up period has passed.
-                    int batchLimit = (elapsed >= BATCH_RAMP_UP_MS) ? MAX_BATCH_SIZE : INITIAL_BATCH_SIZE;
-                    LOGGER.trace("Sending incremental batch for signature {}: limit {} chunks (elapsed {}s)", 
-                            batch.signature58, batchLimit, elapsed / 1000);
-                            sendBatchForSignature(batch, batchLimit, ArbitraryDataFileManager.getInstance(), false, connectedPeers);
+                    sendBatchForSignature(batch, ArbitraryDataFileManager.getInstance(), connectedPeers);
+                    searchAgainIfStuck(batch, ArbitraryDataFileManager.getInstance(), connectedPeers, now);
                 }
             }
-        } catch (Exception e) {
+        } catch (Throwable e) {
+            // Also when out of memory: the scheduler never runs it again after one that gets out
             LOGGER.error("Error in batch processing: {}", e.getMessage(), e);
         }
     }
@@ -736,10 +877,10 @@ public class ArbitraryDataFileRequestThread {
      *    - Fast peers can handle more chunks before being deprioritized
      *    - Capacity = 1000.0 / RTT (chunks per second)
      *    - Weighted load = currentLoad / capacity (normalized workload)
-     *    - Then RTT, queue size as tie-breakers
+     *    - Then RTT with what it has left to send of other resources, queue size as tie-breakers
      * 
-     * 4. No artificial per-batch load limits - only real queue capacity matters
-     *    (checked later in sendBatchForSignature using RTT-aware calculation)
+     * 4. A peer only gets as many chunks as it may have open requests (see ArbitraryDataChunkRequestTracker),
+     *    and one that left our requests unanswered lately only gets what no other peer has room for
      * 
      * This ensures:
      * - Fast peers get proportionally more work than slow peers
@@ -753,8 +894,8 @@ public class ArbitraryDataFileRequestThread {
      * @param chunksByPeer current assignment of chunks to peers (for load tracking)
      * @param signature58 the file signature (for cooldown checking)
      * @param adfm the ArbitraryDataFileManager instance
-     * @param now current timestamp (unused - kept for compatibility)
-     * @param staleThreshold threshold for "recent" data (unused - kept for compatibility)
+     * @param now current timestamp
+     * @param roomByPeer how many more chunks each peer may be asked for in this batch
      * @return selected peer, or null if no peer available
      */
     private Peer selectPeerWithLoadBalancing(
@@ -764,11 +905,10 @@ public class ArbitraryDataFileRequestThread {
             Map<Peer, List<PendingChunk>> chunksByPeer,
             String signature58,
             ArbitraryDataFileManager adfm,
-            Long now,
-            long staleThreshold) {
-        
-        // No artificial per-batch load limits - only real queue capacity matters
-        // Tiers are used for quality-based prioritization, not capacity limiting
+            long now,
+            Map<Peer, Integer> roomByPeer,
+            Map<String, Integer> openForOthers,
+            Set<String> excludedPeers) {
         
         // Get chunk's hop count to determine preferred quality
         Integer chunkHops = chunk.responseInfo.getRequestHops();
@@ -778,6 +918,7 @@ public class ArbitraryDataFileRequestThread {
         List<PeerCandidate> tier1 = new ArrayList<>(); // Low hops (0-1)
         List<PeerCandidate> tier2 = new ArrayList<>(); // Medium hops (2-3)
         List<PeerCandidate> tier3 = new ArrayList<>(); // High hops (4+)
+        List<PeerCandidate> silent = new ArrayList<>(); // Peers that didn't answer lately
         
         Set<String> triedPeers = adfm.getTriedPeersForChunk(signature58, chunk.responseInfo.getHash58());
         for (Peer peer : peerSnapshots.get(chunk)) {
@@ -787,6 +928,9 @@ public class ArbitraryDataFileRequestThread {
             }
             
             String peerAddress = connectedPeer.getPeerData().getAddress().toString();
+            if (excludedPeers.contains(peerAddress)) {
+                continue;
+            }
             if (triedPeers.contains(peerAddress)) {
                 continue; // Already tried this peer for this chunk (timeout or in-flight); retry from another peer
             }
@@ -800,6 +944,9 @@ public class ArbitraryDataFileRequestThread {
             
             // Factor 1: Current load (chunks assigned in this batch)
             int currentLoad = chunksByPeer.getOrDefault(connectedPeer, Collections.emptyList()).size();
+            if (currentLoad >= roomByPeer.get(connectedPeer)) {
+                continue; // It has enough to do for now
+            }
             
             // Factor 2: Queue size (number of queued messages)
             PeerSendManager sendManager = PeerSendManagement.getInstance().getOrCreateSendManager(connectedPeer, true);
@@ -809,28 +956,22 @@ public class ArbitraryDataFileRequestThread {
             Long transferTime = connectedPeer.getDownloadSpeedTracker().getLatestRoundTripTime();
             long roundTripTime = (transferTime != null && transferTime > 0) ? transferTime : Long.MAX_VALUE;
             
-            // Skip peers with RTT > 10 seconds - they're too slow and would block download progress
-            // Peer will automatically get another chance after 10 seconds of inactivity (RTT reset)
-            final long MAX_USABLE_RTT_MS = 10_000L; // 10 seconds
-            if (roundTripTime != Long.MAX_VALUE && roundTripTime > MAX_USABLE_RTT_MS) {
-                LOGGER.debug("Skipping peer {} for chunk {} - RTT {}ms exceeds maximum usable threshold of {}ms (will retry after idle reset)",
-                    connectedPeer, chunk.responseInfo.getHash58(), roundTripTime, MAX_USABLE_RTT_MS);
-                continue; // Skip this peer temporarily
-            }
-            
             // Create candidate
             PeerCandidate candidate = new PeerCandidate(
                 connectedPeer, 
                 currentLoad, 
+                openForOthers.getOrDefault(peerAddress, 0),
+                adfm.getChunkRequests().getQuickestAnswer(peerAddress),
                 hopCount,
                 queueSize,
                 roundTripTime
             );
             
-            // Categorize by tier based on hop count - NO LOAD LIMITS
-            // All peers in a tier are eligible regardless of load
+            // Categorize by tier based on hop count
             // Real queue capacity check happens later in sendBatchForSignature()
-            if (hopCount <= 1) {
+            if (adfm.getChunkRequests().isSilent(signature58, peerAddress, now)) {
+                silent.add(candidate);
+            } else if (hopCount <= 1) {
                 // Tier 1: Low hops (0-1) - BEST quality
                 tier1.add(candidate);
             } else if (hopCount <= 3) {
@@ -846,22 +987,20 @@ public class ArbitraryDataFileRequestThread {
         
         // Select from best available tier (quality-based prioritization)
         List<PeerCandidate> selectedTier = null;
-        String tierName = "";
         if (!tier1.isEmpty()) {
             selectedTier = tier1;
-            tierName = "Tier1";
         } else if (!tier2.isEmpty()) {
             selectedTier = tier2;
-            tierName = "Tier2";
         } else if (!tier3.isEmpty()) {
             selectedTier = tier3;
-            tierName = "Tier3";
+        } else if (!silent.isEmpty()) {
+            selectedTier = silent;
         } else {
             // No peers available for this chunk
             return null;
         }
         
-        // Sort within tier by: capacity-weighted load, RTT, queue size, hop count
+        // Sort within tier by: capacity-weighted load, expected time (see 2.), queue size, hop count
         // CAPACITY-PROPORTIONAL: Fast peers can accumulate more chunks before being deprioritized
         // Weighted load = currentLoad / capacity, where capacity = 1000.0 / RTT (chunks/sec)
         selectedTier.sort((c1, c2) -> {
@@ -891,13 +1030,18 @@ public class ArbitraryDataFileRequestThread {
                 return weightedLoadComparison;
             }
             
-            // 2. Lower round trip time wins (tie-breaker when weighted loads are exactly equal)
-            //    This handles the case where both peers have 0 load and ensures fast peers are preferred
-            if (c1.roundTripTime != c2.roundTripTime) {
-                return Long.compare(c1.roundTripTime, c2.roundTripTime);
+            // 2. The peer that probably sends it first wins (tie-breaker when weighted loads are exactly equal)
+            //    This handles the case where both peers have 0 load and ensures fast peers are preferred.
+            //    What a peer has left to send of other resources comes before it, as they all share its queue.
+            //    What it has left of this one isn't counted: its window limits that.
+            //    A round trip time that was measured while it was busy contains such a wait already
+            long expectedTime1 = Math.max(effectiveRTT1, (c1.openForOthers + 1) * Math.min(c1.quickestAnswer, effectiveRTT1));
+            long expectedTime2 = Math.max(effectiveRTT2, (c2.openForOthers + 1) * Math.min(c2.quickestAnswer, effectiveRTT2));
+            if (expectedTime1 != expectedTime2) {
+                return Long.compare(expectedTime1, expectedTime2);
             }
             
-            // 3. Lower queue size wins (tie-breaker for same weighted load and RTT)
+            // 3. Lower queue size wins (tie-breaker for same weighted load and expected time)
             if (c1.queueSize != c2.queueSize) {
                 return Integer.compare(c1.queueSize, c2.queueSize);
             }
@@ -923,13 +1067,17 @@ public class ArbitraryDataFileRequestThread {
     private static class PeerCandidate {
         final Peer peer;
         final int currentLoad;
+        final int openForOthers; // Chunks of other resources that it has left to send
+        final long quickestAnswer; // In ms, so with hardly any wait behind others
         final int hopCount;
         final int queueSize;
         final long roundTripTime; // Round trip time in ms (lower is better)
         
-        PeerCandidate(Peer peer, int currentLoad, int hopCount, int queueSize, long roundTripTime) {
+        PeerCandidate(Peer peer, int currentLoad, int openForOthers, long quickestAnswer, int hopCount, int queueSize, long roundTripTime) {
             this.peer = peer;
             this.currentLoad = currentLoad;
+            this.openForOthers = openForOthers;
+            this.quickestAnswer = quickestAnswer;
             this.hopCount = hopCount;
             this.queueSize = queueSize;
             this.roundTripTime = roundTripTime;
@@ -937,19 +1085,171 @@ public class ArbitraryDataFileRequestThread {
     }
 
     /**
+     * Whether this service's chunks are requested in file order (see applyRequestOrder), and its first ones from
+     * more than one peer: only for what is played from the start. Also what ArbitraryDataStreamManager streams
+     * without a player (with one, see its isStreamedIfPlayed). This is the one place to change it.
+     */
+    static boolean isFileOrderWanted(Service service) {
+        return service == Service.VIDEO || service == Service.AUDIO;
+    }
+
+    /** The same for one resource: any other file that somebody plays (e.g. a song of an album in Q-Share) counts too. */
+    private static boolean isFileOrderWanted(SignatureBatch batch, ArbitraryTransactionData transactionData) {
+        return isFileOrderWanted(transactionData.getService())
+                || ArbitraryDataStreamManager.isStreamedIfPlayed(transactionData.getService())
+                && ArbitraryDataStreamManager.getInstance().isPlayed(batch.signature58);
+    }
+
+    /**
+     * Puts a resource's unrequested chunks into request order, in place: the metadata, then the last
+     * chunk, then the others in file order (ArbitraryDataChunkRequestOrder). The order comes from the
+     * metadata file: until that is on disk only the metadata itself is left to request, for
+     * METADATA_WAIT_MS at most. A single data file needs no order, so it doesn't wait, and
+     * resources without metadata have nothing else. Those that aren't wanted in file order don't wait
+     * either, and keep the order they have. While somebody waits to play it, only the first ones are
+     * requested until the first chunk tells whether the last ones are needed as well. What players that
+     * have jumped ahead need next comes before the others.
+     * Hashes that aren't part of the resource are dropped from the batch.
+     */
+    private void applyRequestOrder(SignatureBatch batch, ArbitraryTransactionData transactionData,
+                                   List<PendingChunk> unrequestedChunks, ArbitraryDataFileManager adfm) {
+        byte[] metadataHash = transactionData.getMetadataHash();
+        String dataHash58 = Base58.encode(transactionData.getData());
+        if (metadataHash == null) {
+            dropForeignHashes(batch, unrequestedChunks, dataHash58::equals, adfm);
+            return;
+        }
+        String metadataHash58 = Base58.encode(metadataHash);
+        boolean isFileOrderWanted = isFileOrderWanted(batch, transactionData);
+
+        ArbitraryDataChunkRequestOrder order = batch.requestOrder;
+        if (order == null) {
+            ArbitraryDataFile metadataFile;
+            try {
+                metadataFile = ArbitraryDataFile.fromHash58(metadataHash58, transactionData.getSignature());
+            } catch (DataException e) {
+                return;
+            }
+
+            if (!metadataFile.exists()) {
+                Long now = NTP.getTime();
+                boolean isSlow = now != null && now - batch.firstSeenTime > getMetadataWait(batch.signature58);
+                boolean isSingleFile = transactionData.getSize() <= ArbitraryDataFile.CHUNK_SIZE;
+                if (isSingleFile) {
+                    dropForeignHashes(batch, unrequestedChunks, hash58 -> hash58.equals(metadataHash58) || hash58.equals(dataHash58), adfm);
+                }
+                if (isSlow || isSingleFile || !isFileOrderWanted) {
+                    // The metadata is slow to come, or the others don't need it: ask for the metadata
+                    // first, but don't let the others wait for it
+                    unrequestedChunks.sort(Comparator.comparing(chunk -> !metadataHash58.equals(chunk.responseInfo.getHash58())));
+                    return;
+                }
+                // Ask for nothing but the metadata until it is on disk
+                unrequestedChunks.removeIf(chunk -> !metadataHash58.equals(chunk.responseInfo.getHash58()));
+                return;
+            }
+
+            try {
+                ArbitraryDataTransactionMetadata metadata = new ArbitraryDataTransactionMetadata(metadataFile.getFilePath());
+                metadata.read();
+                List<byte[]> chunkHashes = metadata.getChunks();
+                if (chunkHashes == null || chunkHashes.isEmpty()) {
+                    chunkHashes = Collections.singletonList(transactionData.getData()); // A small file isn't split
+                }
+                order = ArbitraryDataChunkRequestOrder.fromMetadata(metadataHash58, chunkHashes);
+            } catch (IOException | DataException | RuntimeException e) {
+                // Probably still being written (files are saved in place): keep this tick's order, read it again next tick
+                LOGGER.debug("Unable to read metadata {} for the chunk order of {}: {}", metadataHash58, batch.signature58, e.getMessage());
+                return;
+            }
+            batch.requestOrder = order;
+        }
+
+        // The metadata is on disk: if it came another way (e.g. the metadata protocol), don't request it again
+        if (batch.pendingChunks.remove(metadataHash58) != null) {
+            adfm.clearChunkReceived(metadataHash58, batch.signature58);
+        }
+        unrequestedChunks.removeIf(chunk -> metadataHash58.equals(chunk.responseInfo.getHash58()));
+
+        final ArbitraryDataChunkRequestOrder knownOrder = order;
+        dropForeignHashes(batch, unrequestedChunks, hash58 -> knownOrder.contains(hash58) || hash58.equals(dataHash58), adfm);
+
+        if (isFileOrderWanted) {
+            int endCount = ArbitraryDataStreamManager.getInstance().getWantedEndChunkCount(batch.signature58);
+            Long now = NTP.getTime();
+            if (endCount >= 0) {
+                order = order.withEnd(endCount)
+                        .withReaders(ArbitraryDataStreamManager.getInstance().getReadChunks(batch.signature58));
+                batch.requestOrder = order;
+            } else if (now != null && now - batch.firstSeenTime <= PLAYER_METADATA_WAIT_MS) {
+                // Somebody wants to play it, and the first chunk will tell what is needed for that: don't fill the
+                // peers' queues with what isn't
+                unrequestedChunks.removeIf(chunk -> !knownOrder.isSoon(chunk.responseInfo.getHash58()));
+            }
+            order.sort(unrequestedChunks, chunk -> chunk.responseInfo.getHash58());
+        }
+    }
+
+    private static long getMetadataWait(String signature58) {
+        boolean isPlayerWaiting = ArbitraryDataStreamManager.getInstance().getWantedEndChunkCount(signature58) < 0;
+        return isPlayerWaiting ? PLAYER_METADATA_WAIT_MS : METADATA_WAIT_MS;
+    }
+
+    /** See ArbitraryDataStreamManager.getMaxRequestsPerPeer. Pages and pictures are small, and somebody waits for them too. */
+    private static int getMaxRequestsPerPeer(SignatureBatch batch) {
+        ArbitraryTransactionData transactionData = batch.transactionData;
+        return transactionData != null && isFileOrderWanted(batch, transactionData)
+                ? ArbitraryDataStreamManager.getInstance().getMaxRequestsPerPeer(batch.signature58) : Integer.MAX_VALUE;
+    }
+
+    /** See ArbitraryDataChunkRequestOrder.patience. */
+    private static Long patience(SignatureBatch batch, ArbitraryTransactionData transactionData, String hash58) {
+        if (!isFileOrderWanted(batch, transactionData)) {
+            return null;
+        }
+        ArbitraryDataChunkRequestOrder order = batch.requestOrder;
+        if (order != null) {
+            return order.patience(hash58);
+        }
+        // Everything else waits for the metadata
+        byte[] metadataHash = transactionData.getMetadataHash();
+        return metadataHash != null && Base58.encode(metadataHash).equals(hash58) ? 0L : null;
+    }
+
+    /** Only files of the resource are asked for. */
+    private static void dropForeignHashes(SignatureBatch batch, List<PendingChunk> unrequestedChunks,
+                                          Predicate<String> isPartOfResource, ArbitraryDataFileManager adfm) {
+        unrequestedChunks.removeIf(chunk -> {
+            String hash58 = chunk.responseInfo.getHash58();
+            if (isPartOfResource.test(hash58)) {
+                return false;
+            }
+            batch.pendingChunks.remove(hash58);
+            adfm.clearChunkReceived(hash58, batch.signature58);
+            return true;
+        });
+    }
+
+    /**
      * Send a batch of chunks for a signature, distributing across available peers.
-     * Uses adaptive batch sizing based on peer RTT to prevent queue buildup.
-     * Each peer gets up to maxChunks of DIFFERENT chunks (no duplicates).
-     * Total sent can be maxChunks * numPeers.
-     * For initial batch, prioritizes peers by hop count (hop 0 = best, directly connected).
+     * A peer gets as many as it may have open requests. Chunks are taken in request order (see
+     * applyRequestOrder), so each peer gets the front-most ones. Each is asked from one peer, but the
+     * first ones of a video or audio file from two, and those soon after them from one more whenever
+     * the ones that were asked keep us waiting (see ArbitraryDataChunkRequestTracker.isOverdue). A small
+     * file that waits behind other resources is asked from one more too (see isBehindOthers there).
      * 
      * @param batch the signature batch to process
-     * @param requestedMaxChunks requested maximum number of chunks to send per peer (may be reduced adaptively)
      * @param adfm the ArbitraryDataFileManager instance
-     * @param isInitialBatch true if this is the initial batch (uses hop-priority sorting), false for incremental batches
      * @param connectedPeersSnapshot optional snapshot of handshaked peers; if null, a fresh snapshot is taken (avoids repeated snapshots when caller passes one from processAllBatches)
      */
-    private void sendBatchForSignature(SignatureBatch batch, int requestedMaxChunks, ArbitraryDataFileManager adfm, boolean isInitialBatch, PeerList connectedPeersSnapshot) {
+    private void sendBatchForSignature(SignatureBatch batch, ArbitraryDataFileManager adfm, PeerList connectedPeersSnapshot) {
+        // Runs that overlap would give a peer more chunks than it has room for
+        synchronized (batch) {
+            requestChunks(batch, adfm, connectedPeersSnapshot);
+        }
+    }
+
+    private void requestChunks(SignatureBatch batch, ArbitraryDataFileManager adfm, PeerList connectedPeersSnapshot) {
         // Use cached transaction data, or fetch lazily on first use
         ArbitraryTransactionData transactionData = batch.transactionData;
         if (transactionData == null) {
@@ -982,26 +1282,130 @@ public class ArbitraryDataFileRequestThread {
         // Get all unrequested chunks
         List<PendingChunk> unrequestedChunks = batch.pendingChunks.values().stream()
                 .filter(chunk -> !adfm.arbitraryDataFileRequests.containsKey(chunk.responseInfo.getHash58()))
-                .collect(Collectors.toList());
+                .collect(Collectors.toCollection(ArrayList::new));
 
-        if (unrequestedChunks.isEmpty()) {
+        // Ask for the metadata first. A video or audio file waits a little for it, and is asked for in file order
+        applyRequestOrder(batch, transactionData, unrequestedChunks, adfm);
+
+        Long now = NTP.getTime();
+        if (now == null) {
             return;
+        }
+
+        final ArbitraryTransactionData transaction = transactionData;
+
+        // What a player needs to start goes out before all else, to two peers. Not again and again,
+        // though, if nobody can deliver it: then the rest of the file still comes in
+        List<PendingChunk> firstChunks = unrequestedChunks.stream()
+                .filter(chunk -> !chunk.isAskedInVain && Long.valueOf(0L).equals(patience(batch, transaction, chunk.responseInfo.getHash58())))
+                .collect(Collectors.toList());
+        unrequestedChunks.removeAll(firstChunks);
+        sendRequests(batch, adfm, transactionData,
+                assignChunks(batch, adfm, connectedPeers, firstChunks, Collections.emptySet(), now), Collections.emptySet(), now);
+
+        // Then the rest in order, those that another peer should be asked for too in between
+        Set<PendingChunk> overdueChunks = getOverdueChunks(batch, adfm, transactionData, now);
+        List<PendingChunk> nextChunks = new ArrayList<>(overdueChunks);
+        nextChunks.addAll(unrequestedChunks);
+        ArbitraryDataChunkRequestOrder order = batch.requestOrder;
+        if (order != null && isFileOrderWanted(batch, transactionData)) {
+            order.sort(nextChunks, chunk -> chunk.responseInfo.getHash58());
+        }
+        sendRequests(batch, adfm, transactionData,
+                assignChunks(batch, adfm, connectedPeers, nextChunks, overdueChunks, now), overdueChunks, now);
+
+        Map<Peer, List<PendingChunk>> takenOverChunks = assignChunksToTakeOver(batch, adfm, connectedPeers, now);
+        sendRequests(batch, adfm, transactionData, takenOverChunks,
+                takenOverChunks.values().stream().flatMap(List::stream).collect(Collectors.toSet()), now);
+    }
+
+    /** The chunks that we asked for, but that one more peer should be asked for too. */
+    private static Set<PendingChunk> getOverdueChunks(SignatureBatch batch, ArbitraryDataFileManager adfm,
+                                                       ArbitraryTransactionData transactionData, long now) {
+        boolean isSmallFile = transactionData.getSize() <= ArbitraryDataFile.CHUNK_SIZE;
+        return batch.pendingChunks.values().stream()
+                .filter(chunk -> {
+                    String hash58 = chunk.responseInfo.getHash58();
+                    Long patience = patience(batch, transactionData, hash58);
+                    return patience != null ? adfm.getChunkRequests().isOverdue(hash58, patience, now)
+                            : isSmallFile && adfm.getChunkRequests().isBehindOthers(hash58, SMALL_FILE_WAIT_MS, now);
+                })
+                .collect(Collectors.toSet());
+    }
+
+    /**
+     * A reader searches again only after 25 to 30 s. If nobody we know can deliver what a player needs
+     * soon, that is too late: search once the replies to the last search are in, then less often.
+     *
+     * @return whether the download is stuck and we may still search for it
+     */
+    private boolean searchAgainIfStuck(SignatureBatch batch, ArbitraryDataFileManager adfm, PeerList connectedPeers, long now) {
+        ArbitraryTransactionData transactionData = batch.transactionData;
+        if (transactionData == null || !isFileOrderWanted(batch, transactionData) || transactionData.getMetadataHash() == null
+                || batch.earlySearches >= MAX_EARLY_SEARCHES || adfm.isSignatureRecentlyCompleted(batch.signature58)
+                || isOnDisk(Base58.encode(transactionData.getData()), transactionData.getSignature())) {
+            return false;
+        }
+
+        // Until the metadata is there, it is what we need
+        ArbitraryDataChunkRequestOrder order = batch.requestOrder;
+        List<String> soon = order != null ? order.getSoon()
+                : Collections.singletonList(Base58.encode(transactionData.getMetadataHash()));
+        boolean isStuck = soon.stream().anyMatch(hash58 -> {
+            PendingChunk chunk = batch.pendingChunks.get(hash58);
+            if (chunk == null) {
+                return !isOnDisk(hash58, transactionData.getSignature()); // Nobody offered it
+            }
+            Set<String> triedPeers = adfm.getTriedPeersForChunk(batch.signature58, hash58);
+            boolean isSomebodyLeft = chunk.getAvailablePeers(connectedPeers).stream()
+                    .map(peer -> peer.getPeerData().getAddress().toString())
+                    .anyMatch(peerAddress -> !triedPeers.contains(peerAddress)
+                            && !adfm.getChunkRequests().isSilent(batch.signature58, peerAddress, now));
+            return !isSomebodyLeft && !adfm.getChunkRequests().isOnItsWay(hash58, STUCK_MS, now);
+        });
+        if (!isStuck) {
+            return false;
+        }
+
+        synchronized (batch) {
+            if (signatureBatches.get(batch.signature58) != batch) {
+                return false; // Cancelled just now: a search would bring it back
+            }
+            long pause = batch.earlySearches == 0 ? SEARCH_REPLIES_MS : 2 * SEARCH_REPLIES_MS;
+            if (ArbitraryDataFileListManager.getInstance().searchEarly(transactionData, pause)) {
+                batch.earlySearches++;
+                LOGGER.debug("Nobody can deliver the next chunks of {}, searching again", batch.signature58);
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Distributes the chunks to the peers that have room, in this order.
+     *
+     * @param requestedChunks those of them that at least one peer was asked for already, and now one more
+     */
+    private Map<Peer, List<PendingChunk>> assignChunks(SignatureBatch batch, ArbitraryDataFileManager adfm, PeerList connectedPeers,
+                                                       List<PendingChunk> chunks, Set<PendingChunk> requestedChunks, long now) {
+        Map<Peer, List<PendingChunk>> chunksByPeer = new HashMap<>();
+        if (chunks.isEmpty()) {
+            return chunksByPeer;
         }
 
         // Create immutable snapshots once per chunk to avoid repeated allocations
         // This prevents massive allocation pressure from getAvailablePeers() being called in loops
         // Resolve Peer objects on-demand from connectedPeers (filters out disconnected peers)
         Map<PendingChunk, List<Peer>> peerSnapshots = new HashMap<>();
-        for (PendingChunk chunk : unrequestedChunks) {
+        for (PendingChunk chunk : chunks) {
             peerSnapshots.put(chunk, Collections.unmodifiableList(chunk.getAvailablePeers(connectedPeers)));
         }
 
-        LOGGER.trace("Processing {} unrequested chunks for signature {}", unrequestedChunks.size(), batch.signature58);
+        LOGGER.trace("Processing {} chunks for signature {}", chunks.size(), batch.signature58);
 
         // Get unique list of available connected peers
         // Use Map keyed by PeerData for consistent deduplication (Peer.equals/hashCode may be inconsistent)
         Map<PeerData, Peer> availablePeersMap = new HashMap<>();
-        for (PendingChunk chunk : unrequestedChunks) {
+        for (PendingChunk chunk : chunks) {
             for (Peer peer : peerSnapshots.get(chunk)) {
                 // Verify peer is still connected
                 Peer connectedPeer = connectedPeers.get(peer.getPeerData());
@@ -1017,7 +1421,7 @@ public class ArbitraryDataFileRequestThread {
 
         if (availablePeersMap.isEmpty()) {
             LOGGER.trace("No connected peers available for signature {}", batch.signature58);
-            return;
+            return chunksByPeer;
         }
 
         // Sort peers for consistent ordering across batches
@@ -1026,84 +1430,125 @@ public class ArbitraryDataFileRequestThread {
             p1.getPeerData().getAddress().toString().compareTo(p2.getPeerData().getAddress().toString())
         );
 
-     
-
-        // Always use MAX_BATCH_SIZE - let per-peer capacity checks throttle individual peers
-        // The capacity-proportional load balancing and RTT-aware queue checks provide sufficient protection
-        int maxChunks = requestedMaxChunks;
-
-        // isInitialBatch is passed as parameter to correctly identify initial vs incremental batches
-        // (The flag batch.initialBatchSent is already set to true before calling this method for initial batches)
-
-        // Get current time and stale threshold for priority system (used by both initial and incremental batches)
-        Long now = NTP.getTime();
-        long staleThreshold = 5 * 1000; // 5 seconds in milliseconds
-
         // Distribute chunks across peers
-        // Each chunk goes to ONE peer (no duplicates)
-        Map<Peer, List<PendingChunk>> chunksByPeer = new HashMap<>();
+        Map<Peer, Integer> roomByPeer = new HashMap<>();
+        int room = 0;
+        List<String> peerAddresses = availablePeersList.stream()
+                .map(peer -> peer.getPeerData().getAddress().toString())
+                .collect(Collectors.toList());
+        if (ArbitraryDataStreamManager.getInstance().isAwaited(batch.signature58)) {
+            adfm.getChunkRequests().startQuickly(batch.signature58, peerAddresses);
+        }
+        Map<String, Integer> roomByAddress = adfm.getChunkRequests().getRooms(batch.signature58, peerAddresses, getMaxRequestsPerPeer(batch));
+        for (Peer peer : availablePeersList) {
+            int peerRoom = roomByAddress.get(peer.getPeerData().getAddress().toString());
+            roomByPeer.put(peer, peerRoom);
+            room += peerRoom;
+        }
 
-        if (isInitialBatch) {
-            // For initial batch: process all chunks without sorting
-            // Hop count is incorporated into tier-based peer selection
-            
-            for (PendingChunk chunk : unrequestedChunks) {
-                Peer selectedPeer = selectPeerWithLoadBalancing(
-                    chunk,
-                    peerSnapshots,
-                    availablePeersMap,
-                    chunksByPeer,
-                    batch.signature58,
-                    adfm,
-                    now,
-                    staleThreshold
-                );
-                
-                if (selectedPeer != null) {
-                    chunksByPeer.computeIfAbsent(selectedPeer, k -> new ArrayList<>()).add(chunk);
-                } else {
-                    // No peer available (e.g. all tried for this chunk) - remove so we don't retry forever
-                    String hash58 = chunk.responseInfo.getHash58();
-                    batch.pendingChunks.remove(hash58);
-                    adfm.clearChunkReceived(hash58, batch.signature58);
-                }
+        Map<String, Integer> openForOthers = adfm.getChunkRequests().countRequestsForOthers(batch.signature58);
+
+        // A peer that didn't answer lately would hardly be quicker than the one that was asked before. Nor
+        // one that is busy with other resources: they all share its queue, and with many downloads at a
+        // time asking twice would only slow them all down
+        Set<String> noSecondChoice = new HashSet<>();
+        if (!requestedChunks.isEmpty()) {
+            noSecondChoice.addAll(adfm.getChunkRequests().getPeersBusyWithOthers(batch.signature58));
+            roomByAddress.keySet().stream()
+                    .filter(peerAddress -> adfm.getChunkRequests().isSilent(batch.signature58, peerAddress, now))
+                    .forEach(noSecondChoice::add);
+        }
+
+        // Chunks that were asked for in vain get every other request at most: if nobody can deliver
+        // them, the rest of the file still comes in
+        Queue<PendingChunk> newChunks = new ArrayDeque<>();
+        Queue<PendingChunk> repeatedChunks = new ArrayDeque<>();
+        for (PendingChunk chunk : chunks) {
+            if (!requestedChunks.contains(chunk)) {
+                allowAskingAgain(chunk, batch.signature58, peerSnapshots.get(chunk), adfm);
             }
-        } else {
-            // For subsequent batches: use same priority system as initial batch
-            // Prefer peers with recent data (latestArrivalTime <= 5 seconds)
-            // If all peers have stale data (> 5 seconds), fall back to hop count
-        
-            
-            for (PendingChunk chunk : unrequestedChunks) {
-                Peer selectedPeer = selectPeerWithLoadBalancing(
-                    chunk,
-                    peerSnapshots,
-                    availablePeersMap,
-                    chunksByPeer,
-                    batch.signature58,
-                    adfm,
-                    now,
-                    staleThreshold
-                );
-                
-                if (selectedPeer != null) {
-                    chunksByPeer.computeIfAbsent(selectedPeer, k -> new ArrayList<>()).add(chunk);
-                } else {
-                    String hash58 = chunk.responseInfo.getHash58();
-                    batch.pendingChunks.remove(hash58);
-                    adfm.clearChunkReceived(hash58, batch.signature58);
+            (chunk.isAskedInVain ? repeatedChunks : newChunks).add(chunk);
+        }
+        while (room > 0 && (!newChunks.isEmpty() || !repeatedChunks.isEmpty())) {
+            boolean isRepeat = newChunks.isEmpty() || (batch.isRepeatNext && !repeatedChunks.isEmpty());
+            PendingChunk chunk = isRepeat ? repeatedChunks.remove() : newChunks.remove();
+            Peer selectedPeer = selectPeerWithLoadBalancing(
+                chunk,
+                peerSnapshots,
+                availablePeersMap,
+                chunksByPeer,
+                batch.signature58,
+                adfm,
+                now,
+                roomByPeer,
+                openForOthers,
+                requestedChunks.contains(chunk) ? noSecondChoice : Collections.emptySet()
+            );
+
+            // Without a peer it stays in the batch, until one has room or another one offers it
+            if (selectedPeer != null) {
+                chunksByPeer.computeIfAbsent(selectedPeer, k -> new ArrayList<>()).add(chunk);
+                room--;
+                // It's not the turn of a peer that has none of the repeated chunks
+                if (isRepeat || repeatedChunks.stream().anyMatch(repeated -> peerSnapshots.get(repeated).contains(selectedPeer))) {
+                    batch.isRepeatNext = !isRepeat;
                 }
             }
         }
+        return chunksByPeer;
+    }
 
+    /**
+     * Mostly near the end of a download, a slow or dead peer could keep chunks waiting while faster
+     * ones have nothing left to do. So those are asked too, at most one of them for each request.
+     */
+    private Map<Peer, List<PendingChunk>> assignChunksToTakeOver(SignatureBatch batch, ArbitraryDataFileManager adfm,
+                                                                 PeerList connectedPeers, long now) {
+        Map<Peer, List<PendingChunk>> chunksByPeer = new HashMap<>();
+        Set<String> idlePeers = adfm.getChunkRequests().getIdlePeers(batch.signature58, now);
+        if (idlePeers.isEmpty()) {
+            return chunksByPeer;
+        }
+
+        List<PendingChunk> openChunks = batch.pendingChunks.values().stream()
+                .filter(chunk -> adfm.getChunkRequests().isRequested(chunk.responseInfo.getHash58()))
+                .collect(Collectors.toCollection(ArrayList::new));
+        ArbitraryDataChunkRequestOrder order = batch.requestOrder;
+        if (order != null) {
+            order.sort(openChunks, chunk -> chunk.responseInfo.getHash58());
+        }
+
+        Map<String, Integer> roomByAddress = adfm.getChunkRequests().getRooms(batch.signature58, idlePeers, getMaxRequestsPerPeer(batch));
+        for (PendingChunk chunk : openChunks) {
+            String hash58 = chunk.responseInfo.getHash58();
+            Set<String> triedPeers = adfm.getTriedPeersForChunk(batch.signature58, hash58);
+            for (Peer peer : chunk.getAvailablePeers(connectedPeers)) {
+                String peerAddress = peer.getPeerData().getAddress().toString();
+                if (idlePeers.contains(peerAddress) && !triedPeers.contains(peerAddress)
+                        && !adfm.isSignaturePeerInCooldown(batch.signature58, peerAddress)
+                        && adfm.getChunkRequests().canTakeOver(hash58, batch.signature58, peerAddress, now)) {
+                    List<PendingChunk> assigned = chunksByPeer.computeIfAbsent(peer, k -> new ArrayList<>());
+                    assigned.add(chunk);
+                    if (assigned.size() >= roomByAddress.get(peerAddress)) {
+                        idlePeers.remove(peerAddress);
+                    }
+                    break;
+                }
+            }
+        }
+        return chunksByPeer;
+    }
+
+    /** @param requestedChunks those of them that at least one peer was asked for already, and now one more */
+    private void sendRequests(SignatureBatch batch, ArbitraryDataFileManager adfm, ArbitraryTransactionData transactionData,
+                              Map<Peer, List<PendingChunk>> chunksByPeer, Set<PendingChunk> requestedChunks, long now) {
         int totalSent = 0;
         
         // Maximum time we want to queue for each peer (in milliseconds)
         // Prevents overwhelming slow peers with too many pending chunks
-        // Balanced to allow fast peers (≤3000ms) full batch, good peers (4000ms) get 30 chunks
         final long MAX_QUEUE_DRAIN_TIME_MS = 120_000L; // 2 minutes of queued work
 
-        // Send up to maxChunks to EACH peer from their assigned list
+        // Send each peer its assigned chunks
         for (Map.Entry<Peer, List<PendingChunk>> peerEntry : chunksByPeer.entrySet()) {
             Peer peer = peerEntry.getKey();
             
@@ -1150,9 +1595,9 @@ public class ArbitraryDataFileRequestThread {
                 continue; // Physical queue is full
             }
 
-            // Take minimum of: requested batch size, time-based limit, physical space
+            // Take minimum of: time-based limit, physical space
             // Minimum of 1 chunk ensures even slow peers can make progress without blocking downloads
-            int maxChunksForThisPeer = Math.max(1, Math.min(Math.min(maxChunks, maxSafeChunks), availableQueueSpace));
+            int maxChunksForThisPeer = Math.max(1, Math.min(maxSafeChunks, availableQueueSpace));
             
             LOGGER.trace("REQUESTER QUEUE STATUS: peer={}, PeerSendMgr={}, Peer.sendQueue={}/{}, queue={}, RTT={}ms, drainTime={}s, sendingChunks={}", 
                 peer, sendManagerQueueSize, peerSendQueueSize, peerSendQueueCapacity, 
@@ -1188,20 +1633,34 @@ public class ArbitraryDataFileRequestThread {
                     continue;
                 }
 
+                // It may have reached the disk another way (e.g. from the relay cache)
+                if (isOnDisk(fileHash, transactionData.getSignature())) {
+                    batch.pendingChunks.remove(fileHash);
+                    adfm.clearChunkReceived(fileHash, batch.signature58);
+                    continue;
+                }
+
                 // Atomically mark as requesting - only proceed if we win the race
                 // This prevents duplicate requests when multiple threads process the same chunk
-                Long prev = adfm.arbitraryDataFileRequests.putIfAbsent(fileHash, NTP.getTime());
-                if (prev != null) {
+                // One that another peer is asked for is marked already, unless it arrived or was given up just now
+                boolean isMarked = requestedChunks.contains(chunk)
+                        ? adfm.arbitraryDataFileRequests.replace(fileHash, now) != null
+                        : adfm.arbitraryDataFileRequests.putIfAbsent(fileHash, now) == null;
+                if (!isMarked) {
                     // Another thread already marked this as requesting - skip (chunk stays in pending for retry if that request times out)
                     continue;
                 }
                 
                 // Separately add to guard map for delayed validation (separate concern)
                 adfm.addGuardTracking(fileHash);
+                String peerAddress = peer.getPeerData().getAddress().toString();
+                int messageId = newMessageId();
+                adfm.recordChunkRequested(fileHash, batch.signature58, peerAddress, messageId, now);
 
                 try {
                     GetArbitraryDataFileMessage message = new GetArbitraryDataFileMessage(
                             transactionData.getSignature(), fileHashBytes);
+                    message.setId(messageId);
                     
                     // Record that we're assigning work to this peer
                     // This helps RTT reset work correctly - even if in-flight requests are slow,
@@ -1211,14 +1670,12 @@ public class ArbitraryDataFileRequestThread {
                     // Pass fileHash for tracking in PeerSendManager pipeline
                     PeerSendManagement.getInstance().getOrCreateSendManager(peer, true).queueMessage(message, fileHash);
                     
-                    adfm.recordChunkRequested(fileHash, batch.signature58, peer.getPeerData().getAddress().toString());
                     sentToThisPeer++;
                     totalSent++;
                     // Chunk stays in pendingChunks until we receive it (onChunkReceived) or cleanup expires the request
                 } catch (MessageException e) {
                     LOGGER.error("Failed to create or queue message for hash {}: {}", fileHash, e.getMessage());
-                    adfm.arbitraryDataFileRequests.remove(fileHash);
-                    adfm.removeGuardTracking(fileHash);
+                    adfm.forgetChunkRequest(fileHash, peerAddress);
                     // Chunk stays in pendingChunks so we can retry from another peer
                 }
             }
@@ -1229,5 +1686,35 @@ public class ArbitraryDataFileRequestThread {
        
     }
 
+    /** A peer that doesn't have the file repeats the id of our request in its answer. */
+    private static int newMessageId() {
+        return ThreadLocalRandom.current().nextInt(1, Integer.MAX_VALUE);
+    }
+
+    /**
+     * Once all connected peers that have a chunk were asked for it in vain, they may be asked again.
+     * Not a relay: it can pass a chunk on only once per offer. Nor for a chunk that can't be saved.
+     */
+    private static void allowAskingAgain(PendingChunk chunk, String signature58, List<Peer> connectedPeers, ArbitraryDataFileManager adfm) {
+        String hash58 = chunk.responseInfo.getHash58();
+        Set<String> triedPeers = adfm.getTriedPeersForChunk(signature58, hash58);
+        if (triedPeers.isEmpty() || chunk.isUnsaved) {
+            return;
+        }
+        if (connectedPeers.stream().allMatch(peer -> triedPeers.contains(peer.getPeerData().getAddress().toString()))) {
+            chunk.isAskedInVain = true;
+            connectedPeers.stream()
+                    .filter(peer -> !chunk.isRelay(peer))
+                    .forEach(peer -> adfm.clearTriedPeerForChunk(signature58, hash58, peer.getPeerData().getAddress().toString()));
+        }
+    }
+
+    private static boolean isOnDisk(String hash58, byte[] signature) {
+        try {
+            return ArbitraryDataFile.fromHash58(hash58, signature).exists();
+        } catch (DataException e) {
+            return false;
+        }
+    }
 
 }

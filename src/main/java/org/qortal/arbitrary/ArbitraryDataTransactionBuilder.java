@@ -157,7 +157,9 @@ public class ArbitraryDataTransactionBuilder {
 
             // Single file resources are handled differently, especially for very small data payloads, as these go on chain
             final boolean isSingleFileResource = FilesystemUtils.isSingleFileResource(path, false);
-            final boolean shouldUseOnChainData = (isSingleFileResource && AES.getEncryptedFileSize(Files.size(path)) <= ArbitraryTransaction.MAX_DATA_SIZE);
+            // If it is a file in a folder, the size of the folder doesn't tell the size of the file: on tmpfs it is a few bytes
+            final boolean shouldUseOnChainData = (isSingleFileResource && AES.getEncryptedFileSize(
+                    Math.max(Files.size(path), FilesystemUtils.getDirectorySize(path.toRealPath()))) <= ArbitraryTransaction.MAX_DATA_SIZE);
 
             // Use zip compression if data isn't going on chain
             Compression compression = shouldUseOnChainData ? Compression.NONE : Compression.ZIP;

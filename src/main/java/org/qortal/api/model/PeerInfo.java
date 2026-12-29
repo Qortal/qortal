@@ -36,20 +36,22 @@ public class PeerInfo {
     public int chunksAvailable;
     
     /**
+     * Number of chunks this peer has sent for the current request.
+     */
+    public int chunksReceived;
+
+    /**
      * Default constructor for JAXB serialization.
      */
     public PeerInfo() {
     }
     
-    public PeerInfo(String id, Speed speed, boolean isDirect) {
-        this(id, speed, isDirect, 0);
-    }
-    
-    public PeerInfo(String id, Speed speed, boolean isDirect, int chunksAvailable) {
+    public PeerInfo(String id, Speed speed, boolean isDirect, int chunksAvailable, int chunksReceived) {
         this.id = id;
         this.speed = speed;
         this.isDirect = isDirect;
         this.chunksAvailable = chunksAvailable;
+        this.chunksReceived = chunksReceived;
     }
 }
 

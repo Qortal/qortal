@@ -27,8 +27,8 @@ public class PeerDownloadSpeedTracker {
     // This balances responsiveness (adapts to changes) with stability (filters noise)
     private static final double ALPHA = 0.3;
     
-    // Reset RTT after 10 seconds of inactivity - matches the exclusion threshold
-    // Allows degraded peers to recover quickly while preventing retry loops
+    // Forget the RTT after this long without a measurement or a new request, so that an old value
+    // doesn't decide which peer is asked
     private static final long IDLE_RESET_MS = 14_000; // 14 seconds
 
     /**
@@ -88,8 +88,7 @@ public class PeerDownloadSpeedTracker {
         boolean assignmentIdle = (lastAssignedTime != null && 
             now - lastAssignedTime > IDLE_RESET_MS);
         
-        // Reset if either condition is met - this prevents peers with slow in-flight
-        // requests from being excluded for longer than 10 seconds
+        // Reset if either condition is met
         if (measurementIdle || assignmentIdle) {
             averageRoundTripTime = null;
             lastUpdateTime = null;

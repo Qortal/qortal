@@ -10,6 +10,7 @@ import org.qortal.arbitrary.exception.MissingDataException;
 import org.qortal.arbitrary.metadata.ArbitraryDataTransactionMetadata;
 import org.qortal.arbitrary.misc.Category;
 import org.qortal.arbitrary.misc.Service;
+import org.qortal.arbitrary.stream.MediaFormat;
 import org.qortal.crypto.AES;
 import org.qortal.crypto.Crypto;
 import org.qortal.data.transaction.ArbitraryTransactionData.Compression;
@@ -26,6 +27,7 @@ import javax.crypto.NoSuchPaddingException;
 import javax.crypto.SecretKey;
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.FileNameMap;
 import java.net.URLConnection;
 import java.nio.file.Files;
@@ -43,6 +45,9 @@ import java.util.stream.Stream;
 public class ArbitraryDataWriter {
 
     private static final Logger LOGGER = LogManager.getLogger(ArbitraryDataWriter.class);
+
+    /** A larger file may only be publishable if it gets smaller in the zip. Headers and encryption add less than the difference. */
+    private static final long MAX_STORED_SIZE = ArbitraryDataFile.MAX_FILE_SIZE - 10 * 1024;
 
     private Path filePath;
     private final String name;
@@ -291,9 +296,15 @@ public class ArbitraryDataWriter {
             try {
 
                 if (this.compression == Compression.ZIP) {
-                    LOGGER.info("Compressing...");
                     String enclosingFolderName = "data";
-                    ZipUtils.zip(this.filePath.toString(), this.compressedPath.toString(), enclosingFolderName);
+                    if (this.isCompressedMedia()) {
+                        LOGGER.info("Zipping without compression...");
+                        ZipUtils.zipStored(this.filePath.toString(), this.compressedPath.toString(), enclosingFolderName);
+                    }
+                    else {
+                        LOGGER.info("Compressing...");
+                        ZipUtils.zip(this.filePath.toString(), this.compressedPath.toString(), enclosingFolderName);
+                    }
                 }
                 else {
                     throw new DataException(String.format("Unknown compression type specified: %s", compression.toString()));
@@ -309,8 +320,22 @@ public class ArbitraryDataWriter {
                 this.filePath = this.compressedPath;
 
             } catch (IOException | DataException e) {
-                throw new DataException("Unable to zip directory", e);
+                throw new DataException("Unable to zip directory: " + e.getMessage(), e);
             }
+        }
+    }
+
+    /**
+     * Whether this is a single video or audio file that hardly gets smaller in a zip. If it is stored there as it is, any
+     * part of it can be played without what comes before it.
+     */
+    private boolean isCompressedMedia() throws IOException {
+        if ((this.service != Service.VIDEO && this.service != Service.AUDIO && this.service != Service.FILE)
+                || !Files.isRegularFile(this.filePath) || Files.size(this.filePath) > MAX_STORED_SIZE) {
+            return false;
+        }
+        try (InputStream in = Files.newInputStream(this.filePath)) {
+            return MediaFormat.isCompressedMedia(in.readNBytes(16));
         }
     }
 

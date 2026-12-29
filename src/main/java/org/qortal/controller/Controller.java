@@ -590,6 +590,7 @@ public class Controller extends Thread {
 		ArbitraryDataStorageManager.getInstance().start();
 		ArbitraryDataRenderManager.getInstance().start();
 		ArbitraryDataHostMonitor.getInstance().start();
+		ArbitraryDataStreamManager.getInstance().start();
 
 		// start rebuild arbitrary resource cache timer task
 		if( Settings.getInstance().isRebuildArbitraryResourceCacheTaskEnabled() ) {
@@ -848,6 +849,8 @@ public class Controller extends Thread {
 				ArbitraryDataManager.getInstance().cleanupRequestCache(now);
 				// Clean up arbitrary data queues and lists
 				ArbitraryDataBuildManager.getInstance().cleanupQueues(now);
+				// Clean up videos that were played while they were downloaded
+				ArbitraryDataStreamManager.getInstance().cleanup(now);
 
 				// Time to 'checkpoint' uncommitted repository writes?
 				if (now >= repositoryCheckpointTimestamp + repositoryCheckpointInterval) {
@@ -1237,6 +1240,7 @@ public class Controller extends Thread {
 			ArbitraryDataFileListManager.getInstance().shutdown();
 			ArbitraryDataCacheManager.getInstance().shutdown();
 			ArbitraryDataBuildManager.getInstance().shutdown();
+			ArbitraryDataStreamManager.getInstance().shutdown();
 			ArbitraryDataCleanupManager.getInstance().shutdown();
 			ArbitraryDataStorageManager.getInstance().shutdown();
 			ArbitraryDataRenderManager.getInstance().shutdown();

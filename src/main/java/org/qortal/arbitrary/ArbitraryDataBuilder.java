@@ -7,6 +7,7 @@ import org.qortal.arbitrary.exception.DataNotPublishedException;
 import org.qortal.arbitrary.exception.MissingDataException;
 import org.qortal.arbitrary.metadata.ArbitraryDataMetadataCache;
 import org.qortal.arbitrary.misc.Service;
+import org.qortal.controller.arbitrary.ArbitraryDataStreamManager;
 import org.qortal.data.transaction.ArbitraryTransactionData;
 import org.qortal.data.transaction.ArbitraryTransactionData.Method;
 import org.qortal.repository.DataException;
@@ -101,6 +102,13 @@ public class ArbitraryDataBuilder {
     private void processTransactions() throws IOException, DataException, MissingDataException {
 
         LOGGER.trace("Found arbitrary transaction {}", Base58.encode(this.transaction.getSignature()));
+
+        // If it was played while it was downloaded then its stream unpacks the rest, and we take the folder
+        Path streamedPath = ArbitraryDataStreamManager.getInstance().takeOutput(this.transaction.getSignature());
+        if (streamedPath != null) {
+            paths.add(streamedPath);
+            return;
+        }
 
         // Build the data file, overwriting anything that was previously there
         String sig58 = Base58.encode(this.transaction.getSignature());
