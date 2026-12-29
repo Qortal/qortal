@@ -1,6 +1,7 @@
 package org.qortal.test;
 
 import org.apache.commons.io.FileUtils;
+import org.apache.commons.lang3.reflect.FieldUtils;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -52,6 +53,23 @@ public class BootstrapTests extends Common {
             Bootstrap bootstrap = new Bootstrap(repository);
             assertTrue(bootstrap.checkRepositoryState());
 
+        }
+    }
+
+    @Test
+    public void testCheckRepositoryStateNamesArchiveSetting() throws DataException, IllegalAccessException {
+        FieldUtils.writeField(Settings.getInstance(), "archiveEnabled", false, true);
+
+        try (final Repository repository = RepositoryManager.getRepository()) {
+            new Bootstrap(repository).checkRepositoryState();
+            fail("Bootstrap creation should require the block archive");
+
+        } catch (DataException e) {
+            // The message should contain the setting that needs to be changed
+            assertTrue(e.getMessage().contains("{\"archiveEnabled\": true}"));
+
+        } finally {
+            FieldUtils.writeField(Settings.getInstance(), "archiveEnabled", true, true);
         }
     }
 

@@ -19,6 +19,8 @@ import java.util.stream.Stream;
  * <p>
  * The {@code get(...)} and {@code contains(...)} methods
  * match based **only on the host/IP address**, ignoring the port.
+ * If several peers share the same host/IP address then {@code get(...)}
+ * prefers the one with the same port.
  * <p>
  * It also provides common list/collection methods like stream(), iterator(),
  * size(), and isEmpty() so it can be used as a drop-in replacement for
@@ -58,8 +60,8 @@ public class PeerList implements Iterable<Peer> {
     }
 
     /**
-     * Returns the Peer associated with the given PeerData,
-     * by looking up its host/IP address (ignores port).
+     * Returns the Peer associated with the given PeerData, by looking up its
+     * host/IP address (only uses port if several peers share the same host).
      *
      * @param pd The PeerData to search for.
      * @return The matching Peer, or null if not found.
@@ -68,14 +70,12 @@ public class PeerList implements Iterable<Peer> {
         if (pd == null || pd.getAddress() == null) {
             return null;
         }
-        // Get host and lookup using the case-insensitive key
-        final String host = pd.getAddress().getHost().toLowerCase();
-        return peerMap.get(host);
+        return this.get(pd.getAddress());
     }
 
     /**
-     * Returns the Peer associated with the given PeerAddress,
-     * by looking up its host/IP address (ignores port).
+     * Returns the Peer associated with the given PeerAddress, by looking up its
+     * host/IP address (only uses port if several peers share the same host).
      *
      * @param pa The PeerAddress to search for.
      * @return The matching Peer, or null if not found.
@@ -86,7 +86,16 @@ public class PeerList implements Iterable<Peer> {
         }
         // Get host and lookup using the case-insensitive key
         final String host = pa.getHost().toLowerCase();
-        return peerMap.get(host);
+        final Peer firstPeer = peerMap.get(host);
+        if (firstPeer == null || pa.equals(firstPeer.getPeerData().getAddress())) {
+            return firstPeer;
+        }
+        // Several nodes can share a host, so look for the one with the same port.
+        // Otherwise use the first one, as a peer's port can differ from the one it advertises.
+        return this.peerList.stream()
+                .filter(peer -> pa.equals(peer.getPeerData().getAddress()))
+                .findFirst()
+                .orElse(firstPeer);
     }
 
     /**

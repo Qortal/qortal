@@ -1236,6 +1236,7 @@ public class ArbitraryDataFileManager extends Thread {
             String signature58 = Base58.encode(signature);
             clearChunkReceived(hash58, signature58);
             ArbitraryDataFileRequestThread.getInstance().onChunkReceived(signature58, hash58, peer);
+            ArbitraryDataFileListManager.getInstance().onChunkReceived(signature58);
         } catch (DataException de) {
             LOGGER.error("FAILED to write hash chunk to disk!");
             ArbitraryDataFileRequestThread.getInstance().onChunkUnsaved(Base58.encode(signature), hash58);
