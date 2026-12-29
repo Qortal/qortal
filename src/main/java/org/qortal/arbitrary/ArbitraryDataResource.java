@@ -218,9 +218,9 @@ public class ArbitraryDataResource {
     }
 
     private boolean allFilesDownloaded(Repository repository) {
-        // Use chunk counts to speed things up if we can
+        // Use chunk counts to speed things up if we can (the total is 0 if they couldn't be calculated)
         if (this.localChunkCount != null && this.totalChunkCount != null &&
-            this.localChunkCount >= this.totalChunkCount) {
+            this.totalChunkCount > 0 && this.localChunkCount >= this.totalChunkCount) {
             return true;
         }
 

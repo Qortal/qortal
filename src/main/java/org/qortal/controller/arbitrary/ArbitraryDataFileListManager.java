@@ -80,6 +80,9 @@ public class ArbitraryDataFileListManager {
      */
     private final ConcurrentHashMap<String, Triple<Integer, Integer, Long>> arbitraryDataSignatureRequests = new ConcurrentHashMap<>();
 
+    /** Signatures of transactions whose chunks turned out to be invalid */
+    private final Set<String> invalidDataSignatures = ConcurrentHashMap.newKeySet();
+
 
     /** Maximum number of seconds that a file list relay request is able to exist on the network */
     public static long RELAY_REQUEST_MAX_DURATION = 20000L;
@@ -129,6 +132,7 @@ public class ArbitraryDataFileListManager {
             return timestamp != null && timestamp < signatureRequestMinimumTimestamp;
         });
         removedCount -= arbitraryDataSignatureRequests.size();
+        invalidDataSignatures.retainAll(arbitraryDataSignatureRequests.keySet());
         
         if (removedCount > 0) {
             LOGGER.debug("Cleaned up {} expired signature request tracking entries (older than 24 hours)", removedCount);
@@ -299,6 +303,29 @@ public class ArbitraryDataFileListManager {
                 return new Triple<>(networkCount, peerCount, now);
             }
         });
+    }
+
+    /**
+     * Called when one of the chunks that we requested has arrived.
+     * We search less and less often for data that can't be found, but as long as chunks are arriving we need
+     * to keep on searching, because chunks are only requested from the peers found by recent searches.
+     * So go back to the point where searches are 1 minute apart.
+     */
+    public void onChunkReceived(String signature58) {
+        if (invalidDataSignatures.contains(signature58)) {
+            return;
+        }
+
+        arbitraryDataSignatureRequests.computeIfPresent(signature58, (key, existing) ->
+                new Triple<>(Math.min(existing.getA(), 12), existing.getB(), existing.getC()));
+    }
+
+    /**
+     * Called when all chunks have arrived, but don't match the data hash in the transaction.
+     * They are deleted and could be requested again, which shouldn't count as progress.
+     */
+    public void onInvalidData(String signature58) {
+        invalidDataSignatures.add(signature58);
     }
 
     public void removeFromSignatureRequests(String signature58) {

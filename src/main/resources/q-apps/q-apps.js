@@ -877,10 +877,6 @@ function getDefaultTimeout(action) {
         // Publishing could take a very long time on slow system, due to the proof-of-work computation
         return 60 * 60 * 1000;
 
-      case "SEND_CHAT_MESSAGE":
-        // Chat messages rely on PoW computations, so allow extra time
-        return 60 * 1000;
-
       case "CREATE_TRADE_BUY_ORDER":
       case "CREATE_TRADE_SELL_ORDER":
       case "CANCEL_TRADE_SELL_ORDER":
@@ -890,6 +886,53 @@ function getDefaultTimeout(action) {
       case "DEPLOY_AT":
       case "SEND_COIN":
         // Allow extra time for other actions that create transactions, even if there is no PoW
+        return 5 * 60 * 1000;
+
+      case "SEND_CHAT_MESSAGE":
+        // Chat messages need the user's approval and rely on PoW computations, so allow extra time
+        return 5 * 60 * 1000;
+
+      case "TRANSFER_ASSET":
+      case "MULTI_ASSET_PAYMENT_WITH_PRIVATE_DATA":
+      case "REGISTER_NAME":
+      case "UPDATE_NAME":
+      case "SELL_NAME":
+      case "CANCEL_SELL_NAME":
+      case "BUY_NAME":
+      case "CREATE_GROUP":
+      case "UPDATE_GROUP":
+      case "LEAVE_GROUP":
+      case "INVITE_TO_GROUP":
+      case "CANCEL_GROUP_INVITE":
+      case "KICK_FROM_GROUP":
+      case "BAN_FROM_GROUP":
+      case "CANCEL_GROUP_BAN":
+      case "ADD_GROUP_ADMIN":
+      case "REMOVE_GROUP_ADMIN":
+      case "ADMIN_ACTION":
+      case "ADD_LIST_ITEMS":
+      case "DELETE_LIST_ITEM":
+      case "GET_LIST_ITEMS":
+      case "GET_HOSTED_DATA":
+      case "DELETE_HOSTED_DATA":
+      case "GET_USER_WALLET":
+      case "GET_USER_WALLET_INFO":
+      case "GET_USER_WALLET_TRANSACTIONS":
+      case "ADD_FOREIGN_SERVER":
+      case "REMOVE_FOREIGN_SERVER":
+      case "SET_CURRENT_FOREIGN_SERVER":
+      case "UPDATE_FOREIGN_FEE":
+      case "SIGN_FOREIGN_FEES":
+      case "REENCRYPT_GROUP_KEYS":
+      case "SESSION_PERMISSIONS":
+      case "NOTIFICATION_PERMISSION":
+      case "LOCK_TAB":
+        // These also wait for the user to accept/deny the popup. If the request timed out before that,
+        // the action could still be carried out after the Q-App was told that it had failed.
+        // Without a UI around the Q-App there might be nobody to answer, so use the default timeout there.
+        if (window.parent === window) {
+          break;
+        }
         return 5 * 60 * 1000;
 
       case "GET_WALLET_BALANCE":
