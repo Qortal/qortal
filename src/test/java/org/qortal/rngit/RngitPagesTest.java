@@ -57,7 +57,7 @@ class RngitPagesTest {
     }
 
     private static String text(Response response) {
-        return new String(response.getData(), StandardCharsets.UTF_8);
+        return new String((byte[]) response.getData(), StandardCharsets.UTF_8);
     }
 
     private static RngitPages.PageRequest request(String remote, String... keysAndValues) {

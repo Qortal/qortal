@@ -298,8 +298,10 @@ public class RngitServer {
     }
 
     static boolean isOk(Response response) {
-        return response != null && !response.isFileResponse() && response.getData().length > 0
-                && response.getData()[0] == RES_OK;
+        if (response == null || response.isFileResponse()) return false;
+        // Object since Reticulum 1.7.2: a response may carry any msgpack value, ours are always bytes
+        Object data = response.getData();
+        return data instanceof byte[] && ((byte[]) data).length > 0 && ((byte[]) data)[0] == RES_OK;
     }
 
     /**
