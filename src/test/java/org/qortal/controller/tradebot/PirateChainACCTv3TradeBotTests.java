@@ -283,13 +283,14 @@ public class PirateChainACCTv3TradeBotTests extends Common {
 		try (java.sql.Connection connection = java.sql.DriverManager.getConnection("jdbc:hsqldb:mem:arrr-migration-" + System.nanoTime(), "SA", "")) {
 			try (java.sql.Statement statement = connection.createStatement()) {
 				statement.execute("CREATE TABLE DatabaseInfo (version INT)"); statement.execute("INSERT INTO DatabaseInfo VALUES (53)");
+				createOtherTables(statement);
 				statement.execute("CREATE TABLE TradeBotStates (trade_private_key VARBINARY(32))");
 				statement.execute("INSERT INTO TradeBotStates VALUES (X'01')");
 				org.qortal.repository.hsqldb.HSQLDBDatabaseUpdates.updateDatabase(connection);
 				try (java.sql.ResultSet row = statement.executeQuery("SELECT funding_fee, funding_output_index FROM TradeBotStates")) {
 					assertTrue(row.next()); assertNull(row.getObject(1)); assertEquals(0, row.getInt(2));
 				}
-				assertEquals(55, org.qortal.repository.hsqldb.HSQLDBDatabaseUpdates.fetchDatabaseVersion(connection));
+				assertEquals(56, org.qortal.repository.hsqldb.HSQLDBDatabaseUpdates.fetchDatabaseVersion(connection));
 				statement.execute("SHUTDOWN");
 			}
 		}
@@ -301,13 +302,14 @@ public class PirateChainACCTv3TradeBotTests extends Common {
 			 java.sql.Statement statement = connection.createStatement()) {
 			statement.execute("CREATE TABLE DatabaseInfo (version INT)");
 			statement.execute("INSERT INTO DatabaseInfo VALUES (54)");
+			createOtherTables(statement);
 			statement.execute("CREATE TABLE ArbitraryResourcesCache (service SMALLINT, created_when BIGINT)");
 			statement.execute("CREATE INDEX ArbitraryResourcesServiceCreatedIndex ON ArbitraryResourcesCache (service, created_when)");
 			statement.execute("CREATE TABLE TradeBotStates (trade_private_key VARBINARY(32))");
 			statement.execute("INSERT INTO TradeBotStates VALUES (X'01')");
 
 			org.qortal.repository.hsqldb.HSQLDBDatabaseUpdates.updateDatabase(connection);
-			assertEquals(55, org.qortal.repository.hsqldb.HSQLDBDatabaseUpdates.fetchDatabaseVersion(connection));
+			assertEquals(56, org.qortal.repository.hsqldb.HSQLDBDatabaseUpdates.fetchDatabaseVersion(connection));
 			try (java.sql.ResultSet row = statement.executeQuery("SELECT trade_private_key, funding_fee, funding_output_index FROM TradeBotStates")) {
 				assertTrue(row.next()); assertArrayEquals(new byte[] { 1 }, row.getBytes(1));
 				assertNull(row.getObject(2)); assertEquals(0, row.getInt(3)); assertFalse(row.next());
@@ -332,10 +334,11 @@ public class PirateChainACCTv3TradeBotTests extends Common {
 		try (java.sql.Connection connection = java.sql.DriverManager.getConnection("jdbc:hsqldb:mem:arrr-partial-fee-" + System.nanoTime(), "SA", "");
 			 java.sql.Statement statement = connection.createStatement()) {
 			statement.execute("CREATE TABLE DatabaseInfo (version INT)"); statement.execute("INSERT INTO DatabaseInfo VALUES (53)");
+			createOtherTables(statement);
 			statement.execute("CREATE TABLE TradeBotStates (funding_fee BIGINT DEFAULT NULL)");
 			statement.execute("INSERT INTO TradeBotStates VALUES (20000)");
 			org.qortal.repository.hsqldb.HSQLDBDatabaseUpdates.updateDatabase(connection);
-			assertEquals(55, org.qortal.repository.hsqldb.HSQLDBDatabaseUpdates.fetchDatabaseVersion(connection));
+			assertEquals(56, org.qortal.repository.hsqldb.HSQLDBDatabaseUpdates.fetchDatabaseVersion(connection));
 			try (java.sql.ResultSet row = statement.executeQuery("SELECT funding_fee, funding_output_index FROM TradeBotStates")) {
 				assertTrue(row.next()); assertEquals(20000L, row.getLong(1)); assertEquals(0, row.getInt(2));
 			}
@@ -348,10 +351,11 @@ public class PirateChainACCTv3TradeBotTests extends Common {
 		try (java.sql.Connection connection = java.sql.DriverManager.getConnection("jdbc:hsqldb:mem:arrr-partial-index-" + System.nanoTime(), "SA", "");
 			 java.sql.Statement statement = connection.createStatement()) {
 			statement.execute("CREATE TABLE DatabaseInfo (version INT)"); statement.execute("INSERT INTO DatabaseInfo VALUES (54)");
+			createOtherTables(statement);
 			statement.execute("CREATE TABLE TradeBotStates (funding_output_index INT DEFAULT 0 NOT NULL)");
 			statement.execute("INSERT INTO TradeBotStates VALUES (2)");
 			org.qortal.repository.hsqldb.HSQLDBDatabaseUpdates.updateDatabase(connection);
-			assertEquals(55, org.qortal.repository.hsqldb.HSQLDBDatabaseUpdates.fetchDatabaseVersion(connection));
+			assertEquals(56, org.qortal.repository.hsqldb.HSQLDBDatabaseUpdates.fetchDatabaseVersion(connection));
 			try (java.sql.ResultSet row = statement.executeQuery("SELECT funding_fee, funding_output_index FROM TradeBotStates")) {
 				assertTrue(row.next()); assertNull(row.getObject(1)); assertEquals(2, row.getInt(2));
 			}
@@ -437,5 +441,13 @@ public class PirateChainACCTv3TradeBotTests extends Common {
 		request.foreignAmount = 100_000_000L;
 		request.tradeTimeout = 60;
 		return request;
+	}
+
+	/** Minimal versions of types and tables that updates after version 54 refer to. */
+	private static void createOtherTables(java.sql.Statement statement) throws java.sql.SQLException {
+		statement.execute("CREATE TYPE Signature AS VARBINARY(64)");
+		statement.execute("CREATE TYPE QortalPublicKey AS VARBINARY(32)");
+		statement.execute("CREATE TYPE GroupID AS INTEGER");
+		statement.execute("CREATE TABLE Transactions (signature Signature PRIMARY KEY)");
 	}
 }
