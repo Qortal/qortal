@@ -45,14 +45,18 @@ class RngitWorkTest {
         work = new RngitWork(repo, repositories, "public", "repo");
     }
 
+    private static byte[] data(Response r) {
+        return (byte[]) r.getData();
+    }
+
     private static String text(Response r) {
-        return new String(r.getData(), 1, r.getData().length - 1, StandardCharsets.UTF_8);
+        return new String(data(r), 1, data(r).length - 1, StandardCharsets.UTF_8);
     }
 
     @SuppressWarnings("unchecked")
     private static Map<Object, Object> body(Response r) {
-        assertEquals(0, r.getData()[0], () -> "expected RES_OK, got: " + text(r));
-        return (Map<Object, Object>) MsgPackUtils.unpackObject(java.util.Arrays.copyOfRange(r.getData(), 1, r.getData().length));
+        assertEquals(0, data(r)[0], () -> "expected RES_OK, got: " + text(r));
+        return (Map<Object, Object>) MsgPackUtils.unpackObject(java.util.Arrays.copyOfRange(data(r), 1, data(r).length));
     }
 
     private static Map<Object, Object> request(Object... kv) {
@@ -97,7 +101,7 @@ class RngitWorkTest {
         assertEquals(1, ((List<?>) view.get("comments")).size());
 
         assertEquals("No access, not author", text(work.edit(signed(bob, "doc_id", 1L, "content", "Hijack"), bob)));
-        assertEquals(0, work.edit(signed(alice, "doc_id", 1L, "content", "Body v2"), alice).getData()[0]);
+        assertEquals(0, data(work.edit(signed(alice, "doc_id", 1L, "content", "Body v2"), alice))[0]);
 
         assertEquals("completed", body(work.move(request("doc_id", 1L), alice, true)).get("scope"));
         assertEquals("Not allowed", text(work.move(request("doc_id", 1L), bob, false)));
@@ -105,7 +109,7 @@ class RngitWorkTest {
 
         // The reference fails this delete: the document has no .allowed file
         assertEquals("No access, not author", text(work.delete(request("doc_id", 1L), bob)));
-        assertEquals(0, work.delete(request("doc_id", 1L), alice).getData()[0]);
+        assertEquals(0, data(work.delete(request("doc_id", 1L), alice))[0]);
         assertFalse(Files.exists(Path.of(repo + ".work/active/1")));
         assertEquals("Document not found", text(work.delete(request("doc_id", 1L), alice)));
     }

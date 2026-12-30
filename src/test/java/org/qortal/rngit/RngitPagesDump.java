@@ -53,7 +53,7 @@ public class RngitPagesDump {
                     file.write(Files.readAllBytes(response.getFile().toPath()));
                     out = file.toByteArray();
                 } else {
-                    out = response.getData();
+                    out = (byte[]) response.getData();
                 }
             } catch (Exception e) {
                 out = ("EXCEPTION " + e).getBytes(StandardCharsets.UTF_8);
