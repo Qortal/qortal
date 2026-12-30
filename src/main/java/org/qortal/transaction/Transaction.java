@@ -80,7 +80,8 @@ public abstract class Transaction {
 		REWARD_SHARE(38, false),
 		ACCOUNT_LEVEL(39, false),
 		TRANSFER_PRIVS(40, false),
-		PRESENCE(41, false);
+		PRESENCE(41, false),
+		CANCEL_ALL_GROUP_INVITES(42, true);
 
 		public final int value;
 		public final boolean needsApproval;

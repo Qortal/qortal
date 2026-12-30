@@ -1134,6 +1134,15 @@ public class HSQLDBDatabaseUpdates {
 					ensureTradeBotRecoveryColumns(connection);
 					break;
 
+				case 55:
+					// Cancel all of a group's pending invites
+					stmt.execute("CREATE TABLE IF NOT EXISTS CancelAllGroupInvitesTransactions (signature Signature, admin QortalPublicKey NOT NULL, "
+							+ "group_id GroupID NOT NULL, " + TRANSACTION_KEYS + ")");
+					// Invites cancelled by above transactions, for rebuilding them when orphaning
+					stmt.execute("CREATE TABLE IF NOT EXISTS CancelledGroupInvites (signature Signature, invite_reference Signature, "
+							+ "PRIMARY KEY (signature, invite_reference), FOREIGN KEY (signature) REFERENCES Transactions (signature) ON DELETE CASCADE)");
+					break;
+
 				default:
 					// nothing to do
 					return false;

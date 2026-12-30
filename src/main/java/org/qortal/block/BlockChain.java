@@ -97,7 +97,8 @@ public class BlockChain {
 		mintedBlocksAdjustmentRemovalHeight,
 		atValidateHeight,
 		onlineAccountsSignatureV2Height,
-		assetOrderBoundsHeight
+		assetOrderBoundsHeight,
+		cancelAllGroupInvitesTimestamp
 	}
 
     // V5.5 Default List of Historic Triggers
@@ -360,6 +361,7 @@ public class BlockChain {
 		defaultFeatureTriggerHeight.put(FeatureTrigger.mintedBlocksAdjustmentRemovalHeight, 2206300L);
 		defaultFeatureTriggerHeight.put(FeatureTrigger.onlineAccountsSignatureV2Height, 9999999999999L);
 		defaultFeatureTriggerHeight.put(FeatureTrigger.assetOrderBoundsHeight, 9999999999999L);
+		defaultFeatureTriggerHeight.put(FeatureTrigger.cancelAllGroupInvitesTimestamp, 9999999999999L);
 
 		try  {
 			// Attempt to unmarshal JSON stream to BlockChain config
@@ -721,6 +723,10 @@ public class BlockChain {
 
 	public long getAssetOrderBoundsHeight() {
 		return this.featureTriggers.get(FeatureTrigger.assetOrderBoundsHeight.name()).longValue();
+	}
+
+	public long getCancelAllGroupInvitesTimestamp() {
+		return this.featureTriggers.get(FeatureTrigger.cancelAllGroupInvitesTimestamp.name()).longValue();
 	}
 
 	// More complex getters for aspects that change by height or timestamp

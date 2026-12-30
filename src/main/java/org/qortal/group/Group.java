@@ -11,7 +11,10 @@ import org.qortal.repository.DataException;
 import org.qortal.repository.GroupRepository;
 import org.qortal.repository.Repository;
 
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 
 import static java.util.Arrays.stream;
@@ -723,6 +726,33 @@ public class Group {
 
 		// Clear cached reference to invite transaction
 		cancelGroupInviteTransactionData.setInviteReference(null);
+	}
+
+	public void cancelAllInvites(CancelAllGroupInvitesTransactionData cancelAllGroupInvitesTransactionData) throws DataException {
+		List<byte[]> inviteReferences = new ArrayList<>();
+
+		for (GroupInviteData groupInviteData : groupRepository.getInvitesByGroupId(this.groupData.getGroupId())) {
+			// Save reference to invite transaction so invite can be rebuilt during orphaning.
+			inviteReferences.add(groupInviteData.getReference());
+
+			// Delete invite
+			this.deleteInvite(groupInviteData.getInvitee());
+		}
+
+		cancelAllGroupInvitesTransactionData.setInviteReferences(inviteReferences);
+	}
+
+	public void uncancelAllInvites(CancelAllGroupInvitesTransactionData cancelAllGroupInvitesTransactionData) throws DataException {
+		// Reinstate invites
+		for (byte[] inviteReference : cancelAllGroupInvitesTransactionData.getInviteReferences()) {
+			TransactionData transactionData = this.repository.getTransactionRepository().fromSignature(inviteReference);
+			if (transactionData != null) {
+				this.addInvite((GroupInviteTransactionData) transactionData);
+			}
+		}
+
+		// Clear cached references to invite transactions
+		cancelAllGroupInvitesTransactionData.setInviteReferences(Collections.emptyList());
 	}
 
 	public void join(JoinGroupTransactionData joinGroupTransactionData) throws DataException {
