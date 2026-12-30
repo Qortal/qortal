@@ -32,10 +32,11 @@ import java.util.Arrays;
 	CreateGroupTransactionData.class, UpdateGroupTransactionData.class,
 	AddGroupAdminTransactionData.class, RemoveGroupAdminTransactionData.class,
 	GroupBanTransactionData.class, CancelGroupBanTransactionData.class,
-	GroupKickTransactionData.class, GroupInviteTransactionData.class,
+	GroupKickTransactionData.class, GroupInviteTransactionData.class, CancelGroupInviteTransactionData.class,
 	JoinGroupTransactionData.class, LeaveGroupTransactionData.class,
 	GroupApprovalTransactionData.class, SetGroupTransactionData.class,
 	UpdateAssetTransactionData.class,
+	PublicizeTransactionData.class, TransferPrivsTransactionData.class,
 	AccountFlagsTransactionData.class, RewardShareTransactionData.class,
 	AccountLevelTransactionData.class, ChatTransactionData.class, PresenceTransactionData.class
 })
