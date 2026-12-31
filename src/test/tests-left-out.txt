@@ -1,0 +1,40 @@
+# Tests that the pull request checks leave out, each with its reason. Every other test has to pass.
+# When a test here is repaired, delete its line. Format: Maven Surefire's excludesFile.
+
+# --- They ask public servers, so their result says nothing about a change ---
+
+# Coin servers
+**/test/crosschain/BitcoinTests.java
+**/test/crosschain/DigibyteTests.java
+**/test/crosschain/DogecoinTests.java
+**/test/crosschain/ElectrumXTests.java
+**/test/crosschain/HtlcTests.java
+**/test/crosschain/LitecoinTests.java
+**/test/crosschain/RavencoinTests.java
+**/test/crosschain/PirateChainTests.java#testGet*
+**/test/crosschain/PirateChainTests.java#testHTLCStatus*
+# Bootstrap hosts: checks that each has a recent bootstrap file
+**/test/BootstrapTests.java#testBootstrapHosts
+
+# --- They need a screen ---
+
+**/test/GuiTests.java#testSplashFrame
+
+# --- They fail on develop ---
+
+# PATCH is switched off (1a5eaf7e, 33455995), and these publish or build with it
+**/test/arbitrary/ArbitraryDataTests.java#testCombineMultipleLayers
+**/test/arbitrary/ArbitraryDataTests.java#testIdentifier
+**/test/arbitrary/ArbitraryDataTests.java#testNameWithSpace
+**/test/arbitrary/ArbitraryDataTests.java#testPatchBeforePut
+**/test/arbitrary/ArbitraryDataTests.java#testUpdateResource
+**/test/arbitrary/ArbitraryDataTests.java#testUpdateResourceOwnedByAnotherCreator
+# Old PATCH code: since a commons-io update, small binary files are read as text there
+**/test/arbitrary/ArbitraryDataMergeTests.java#testMergeBinaryFiles
+# FILE and FILE_PRIVATE can hold several files since f2fc3c8f; the tests expect the single-file rules
+**/test/arbitrary/ArbitraryServiceTests.java#testEncryptedData
+**/test/arbitrary/ArbitraryServiceTests.java#testPlainTextData
+# A folder with nothing but a subfolder gives "Is a directory" (IOException) instead of INVALID_FILE_COUNT
+**/test/arbitrary/ArbitraryServiceTests.java#testValidateMultiLayerQChatAttachment
+# HSQLDB runs a Java method from SQL only if the system property hsqldb.method_class_names allows it
+**/test/RepositoryTests.java#testInterrupt

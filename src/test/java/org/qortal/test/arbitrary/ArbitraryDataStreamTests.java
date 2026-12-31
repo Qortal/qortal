@@ -272,6 +272,7 @@ public class ArbitraryDataStreamTests extends StreamingCommon {
             manager.start();
             assertFalse(Files.exists(streamsPath));
             assertTrue(Files.exists(builtFile));
+            stopTimer(); // Else the first one would go on in the tests that follow
             manager.start();
         }
     }
