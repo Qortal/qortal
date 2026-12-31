@@ -1663,6 +1663,11 @@ public class ReticulumPeer implements Peer {
         return announced > 0 ? announced : 0x600010000L; // 6.1.0
     }
 
+    /** False until this peer's version was learned from one of its announces. */
+    boolean isVersionKnown() {
+        return this.peersVersionString != null;
+    }
+
     public String getPeersVersionString() {
         // Real version comes from the peer's announce appData (QAN1), set via setPeersVersionString()
         // from RNS.getNewPeer()/onIncomingPeerIdentified(). Until that announce has been seen the

@@ -302,6 +302,11 @@ final class RNSPeerRegistry {
         return encodeHexString(hashFromNameAndIdentity(aspectName(peer), identity));
     }
 
+    /** The destination a remote identity uses for {@code aspect}. */
+    static byte[] destinationHash(PeerAspect aspect, Identity identity) {
+        return hashFromNameAndIdentity(aspectName(aspect), identity);
+    }
+
     private static String aspectName(ReticulumPeer peer) {
         return aspectName(peer.getPeerAspect());
     }

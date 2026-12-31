@@ -8,6 +8,7 @@ import io.reticulum.destination.DestinationType;
 import io.reticulum.destination.Direction;
 import io.reticulum.destination.ProofStrategy;
 import io.reticulum.identity.Identity;
+import io.reticulum.identity.IdentityKnownDestination;
 import static io.reticulum.link.LinkStatus.ACTIVE;
 import lombok.Getter;
 
@@ -282,6 +283,8 @@ public class RNS {
         return new RNSAspectRunner(aspect, destination, minDesiredPeers, messageTaskType, store,
                 registry, policy, gatewayManager, rnsWorkerPool, this::buildAnnounceAppData,
                 (dhash, identity) -> peers.createLinkedPeerFromIdentity(dhash, identity, aspect),
+                new RNSVersionResolver(aspect, registry, announcedVersions,
+                        IdentityKnownDestination::recallAppData, dhash -> Transport.getInstance().requestPath(dhash)),
                 this::isShuttingDown, logInterfaceStatus, rnsThreadPriority);
     }
 

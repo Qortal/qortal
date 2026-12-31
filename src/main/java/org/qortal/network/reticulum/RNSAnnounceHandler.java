@@ -64,6 +64,12 @@ final class RNSAnnounceHandler implements AnnounceHandler {
         return null;
     }
 
+    /** Path answers carry the peer's latest announce, which is how a missing version is learned. */
+    @Override
+    public Boolean receivePathResponses() {
+        return true;
+    }
+
     @Override
     // Serialises announce processing per handler instance. Note the two instances (BASE, DATA)
     // hold separate Lombok $locks, so this does NOT serialise the aspects against each other —
@@ -100,7 +106,7 @@ final class RNSAnnounceHandler implements AnnounceHandler {
             announcedVersion = info.getVersion();
             // If the announce advertises a Qortal gateway, optionally dial it as a dynamic
             // backbone client interface.
-            if (info.hasGateway()) {
+            if (info.hasGateway() && !isPathResponse) {
                 gateways.maybeAddDynamicGateway(info.getGatewayHost(), info.getGatewayPort());
             }
             // Cache the announced version so incoming peers (no announce at construction) can
@@ -109,6 +115,12 @@ final class RNSAnnounceHandler implements AnnounceHandler {
                 versions.put(announcedIdentity, announcedVersion);
                 updatePeerVersions(destinationHash, announcedIdentity, announcedVersion);
             }
+        }
+
+        // A path answer is a stored announce, so it does not show that the peer is up. Creating
+        // links for known peers stays with RNSAspectRunner's reconnect pass and its backoff.
+        if (isPathResponse) {
+            return;
         }
 
         // Enforce minPeerVersion: skip peers that announce a version below the configured

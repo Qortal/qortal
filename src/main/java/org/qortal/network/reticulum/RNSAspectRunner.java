@@ -61,6 +61,8 @@ final class RNSAspectRunner {
      * are dispatched to the worker pool, and the ping interval it also drives is 55 s.
      */
     private static final long LOOP_SLEEP_MS = 50L;
+    /** How often to ask for the version of connected peers that have not announced one. */
+    private static final long VERSION_INTERVAL_MS = 60_000L;
     private static final long THREAD_JOIN_MS = 5_000L;
     private static final long EXECUTOR_KEEPALIVE_S = 5L;
     /** Announce this soon after start when the peer store has hashes to reconnect to. */
@@ -85,6 +87,7 @@ final class RNSAspectRunner {
     private final ExecutorService workerPool;       // shared with the other aspect
     private final Supplier<byte[]> appDataSupplier;
     private final BiConsumer<byte[], Identity> peerFactory;
+    private final RNSVersionResolver versionResolver;
     private final BooleanSupplier shuttingDown;
     private final boolean logInterfaceStatus;
 
@@ -101,6 +104,7 @@ final class RNSAspectRunner {
     private Thread thread;
     private volatile long lastAnnounceMs = 0;
     private volatile long lastReconnectMs = 0;
+    private long lastVersionMs = 0;                 // reconnect executor thread only
     // Timestamp-based guards: 0 = no task running; non-zero = task started at that ms.
     // Timestamps (rather than booleans) allow a watchdog to force-reset after the timeout.
     // createLinkedPeerFromIdentity() and requestPath() call Reticulum transport code that can
@@ -118,6 +122,7 @@ final class RNSAspectRunner {
      *                           {@code NetworkData.onMessage()}
      * @param peerFactory        creates and tracks an initiator peer of this aspect from a cached
      *                           identity; the side effects stay in {@code RNS}
+     * @param versionResolver    asks for the version of connected peers that have not announced one
      * @param logInterfaceStatus whether to log per-interface online status each reconnect cycle.
      *                           Interface state is transport-wide, not per-aspect, so only one
      *                           runner does it — otherwise the line rate simply doubles.
@@ -133,6 +138,7 @@ final class RNSAspectRunner {
                     ExecutorService workerPool,
                     Supplier<byte[]> appDataSupplier,
                     BiConsumer<byte[], Identity> peerFactory,
+                    RNSVersionResolver versionResolver,
                     BooleanSupplier shuttingDown,
                     boolean logInterfaceStatus,
                     int threadPriority) {
@@ -147,6 +153,7 @@ final class RNSAspectRunner {
         this.workerPool = Objects.requireNonNull(workerPool);
         this.appDataSupplier = Objects.requireNonNull(appDataSupplier);
         this.peerFactory = Objects.requireNonNull(peerFactory);
+        this.versionResolver = Objects.requireNonNull(versionResolver);
         this.shuttingDown = Objects.requireNonNull(shuttingDown);
         this.logInterfaceStatus = logInterfaceStatus;
 
@@ -366,6 +373,17 @@ final class RNSAspectRunner {
             }
         }
         policy.evictOlderThan(FAILURE_STATE_MAX_AGE_MS);
+
+        // Before the early return: connected peers need this also when there are enough of them
+        long nowMs = System.currentTimeMillis();
+        if (nowMs - lastVersionMs >= VERSION_INTERVAL_MS) {
+            lastVersionMs = nowMs;
+            try {
+                versionResolver.resolve();
+            } catch (Exception e) {
+                log.warn("{}: could not request missing peer versions: {}", aspect, e.getMessage());
+            }
+        }
 
         if (activePeers >= minDesiredPeers || reconnectTargets.isEmpty()) return;
 
