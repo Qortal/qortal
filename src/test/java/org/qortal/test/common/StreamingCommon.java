@@ -52,6 +52,13 @@ public class StreamingCommon extends Common {
         PublishedVideo.registerName("bob", "bob");
     }
 
+    protected void stopTimer() throws Exception {
+        ExecutorService timer = (ExecutorService) FieldUtils.readField(manager, "scheduler", true);
+        if (timer != null) {
+            timer.shutdownNow();
+        }
+    }
+
     @After
     public void tearDownStreaming() throws Exception {
         FieldUtils.writeStaticField(Controller.class, "isStopping", true, true); // For the builder threads

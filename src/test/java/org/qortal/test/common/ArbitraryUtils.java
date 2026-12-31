@@ -85,7 +85,12 @@ public class ArbitraryUtils {
 
         // Write a random string to the file
         BufferedWriter file1Writer = new BufferedWriter(new FileWriter(file));
-        String initialString = ArbitraryUtils.generateRandomString(length - 1); // -1 due to newline at EOF
+        // Random letters can match a file signature (such as "BM" for a bitmap), which changes the detected MIME type,
+        // so start with fixed text where there is room for it
+        String opening = "Plain text, so that no file signature turns up in it by chance: ";
+        if (length < 2 * opening.length())
+            opening = "";
+        String initialString = opening + ArbitraryUtils.generateRandomString(length - 1 - opening.length()); // -1 due to newline at EOF
 
         // Add a newline every 50 chars
         // initialString = initialString.replaceAll("(.{50})", "$1\n");
