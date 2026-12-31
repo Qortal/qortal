@@ -211,6 +211,8 @@ public class ReticulumPeer implements Peer {
      * Last time we detected this peer as TOO_DIVERGENT
      */
     private Long lastTooDivergentTime;
+    /** Reported by {@link #getPeersVersionString()} until the peer's announce has been seen. */
+    static final String UNKNOWN_VERSION = "unknown";
     /**
      * Version string as reported by peer.
      */
@@ -1663,10 +1665,10 @@ public class ReticulumPeer implements Peer {
 
     public String getPeersVersionString() {
         // Real version comes from the peer's announce appData (QAN1), set via setPeersVersionString()
-        // from RNS.getNewPeer()/onIncomingPeerIdentified(). Falls back to the historical floor until
-        // that peer's announce has been seen. getPeersVersion() parses the same string for the
-        // numeric min-version gate.
-        return this.peersVersionString != null ? this.peersVersionString : "6.1.0";
+        // from RNS.getNewPeer()/onIncomingPeerIdentified(). Until that announce has been seen the
+        // version is reported as unknown, not as a made-up number; getPeersVersion() still uses the
+        // 6.1.0 floor for the numeric min-version gate.
+        return this.peersVersionString != null ? this.peersVersionString : UNKNOWN_VERSION;
     }
 
     public void setPeersVersion(String versionString, long version) {
