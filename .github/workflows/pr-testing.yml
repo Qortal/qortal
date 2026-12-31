@@ -1,37 +1,57 @@
 name: PR testing
 
 on:
+  pull_request:
+    branches: [ develop, master ]
   push:
-    branches: [ master ]
+    branches: [ develop, master ]
+
+permissions:
+  contents: read
 
 jobs:
   mavenTesting:
+    name: Tests (${{ matrix.part }})
     runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Proof of work and long waits: a few tests that take about as long as all the others together
+          - part: slow
+            select: -Dtest=MessageTests,EPCTests
+          # Everything else, new test classes too, except what src/test/tests-left-out.txt lists with its reason
+          - part: main
+            select: -Dsurefire.excludes=**/MessageTests.java,**/EPCTests.java -Dsurefire.excludesFile=src/test/tests-left-out.txt
     steps:
-    - uses: actions/checkout@v3
+    - uses: actions/checkout@v7
+    - name: Set up the Java JDK
+      uses: actions/setup-java@v6
+      with:
+        java-version: '11'
+        distribution: 'temurin'
     - name: Cache local Maven repository
-      uses: actions/cache@v3
+      uses: actions/cache@v6
       with:
         path: ~/.m2/repository
         key: ${{ runner.os }}-maven-${{ hashFiles('**/pom.xml') }}
         restore-keys: |
           ${{ runner.os }}-maven-
-    - name: Set up the Java JDK
-      uses: actions/setup-java@v3
-      with:
-        java-version: '11'
-        distribution: 'adopt'
 
     - name: Load custom deps
       run: |
-        mvn install -DskipTests=true --file pom.xml
+        mvn -B install -DskipTests=true --file pom.xml
 
-    - name: Run all tests
+    # The pom skips tests unless skipJUnitTests is false; -DskipTests=false alone runs none
+    - name: Run the tests
       run: |
-        mvn -B clean test -DskipTests=false --file pom.xml
-        if [ -f "target/site/jacoco/index.html" ]; then echo "Total coverage: $(cat target/site/jacoco/index.html | grep -o 'Total[^%]*%' | grep -o '[0-9]*%')"; fi
+        mvn -B test -DskipJUnitTests=false -Dmaven.test.redirectTestOutputToFile=true ${{ matrix.select }} --file pom.xml
 
-    - name: Log coverage percentage
-      run: |
-        if [ ! -f "target/site/jacoco/index.html" ]; then echo "No coverage information available"; fi
-        if [ -f "target/site/jacoco/index.html" ]; then echo "Total coverage: $(cat target/site/jacoco/index.html | grep -o 'Total[^%]*%' | grep -o '[0-9]*%')"; fi
+    - name: Keep the test reports
+      if: failure()
+      uses: actions/upload-artifact@v7
+      with:
+        name: test-reports-${{ matrix.part }}
+        path: target/surefire-reports
+        retention-days: 14
