@@ -176,4 +176,63 @@ class ReconnectPolicyTest {
         assertTrue(policy.isBackingOff("aaaa"));
         assertEquals(BASE_BACKOFF_MS, policy.backoffMs("aaaa"));
     }
+
+    // --- links that establish but die young ---
+
+    private static final long SHORT = 30_000L;
+
+    @Test
+    void oneShortLinkIsLetOff() {
+        assertEquals(0L, policy.linkEnded("aaaa", SHORT));
+        assertFalse(policy.isHeldBack("aaaa"));
+        assertFalse(policy.isHeldBack("never-seen"));
+    }
+
+    @Test
+    void shortLinksInARowHoldThePeerBackLongerUpToTenMinutes() {
+        policy.linkEnded("aaaa", SHORT);
+
+        for (long minutes : new long[] { 1, 2, 4, 8, 10, 10 }) {
+            assertEquals(minutes * 60_000L, policy.linkEnded("aaaa", SHORT));
+            assertTrue(policy.isHeldBack("aaaa"));
+        }
+        assertFalse(policy.isHeldBack("bbbb"));
+        assertEquals(10 * 60_000L, ReconnectPolicy.shortLinkBackoffMs(Integer.MAX_VALUE));
+    }
+
+    @Test
+    void connectingDoesNotForgiveShortLinksButALastingLinkDoes() {
+        policy.linkEnded("aaaa", SHORT);
+        policy.linkEnded("aaaa", SHORT);
+
+        policy.clear("aaaa");   // what every successful connection does
+        assertTrue(policy.isHeldBack("aaaa"));
+
+        assertEquals(0L, policy.linkEnded("aaaa", ReconnectPolicy.STABLE_LINK_MS));
+        assertFalse(policy.isHeldBack("aaaa"));
+        assertEquals(0L, policy.linkEnded("aaaa", SHORT), "must count from the start again");
+    }
+
+    @Test
+    void shortLinksDoNotCountAsFailuresToConnect() {
+        policy.linkEnded("aaaa", SHORT);
+        policy.linkEnded("aaaa", SHORT);
+
+        assertFalse(policy.isBackingOff("aaaa"));
+        assertEquals(0, policy.size());
+    }
+
+    @Test
+    void evictionDropsOldShortLinksOnly() throws InterruptedException {
+        policy.linkEnded("old", SHORT);
+        policy.linkEnded("old", SHORT);
+        Thread.sleep(200L);
+        policy.linkEnded("recent", SHORT);
+        policy.linkEnded("recent", SHORT);
+
+        policy.evictOlderThan(100L);
+
+        assertFalse(policy.isHeldBack("old"));
+        assertTrue(policy.isHeldBack("recent"));
+    }
 }

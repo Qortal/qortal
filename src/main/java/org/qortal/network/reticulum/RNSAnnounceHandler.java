@@ -10,6 +10,7 @@ import org.qortal.settings.Settings;
 import java.util.Arrays;
 import java.util.List;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 
 import static io.reticulum.link.LinkStatus.ACTIVE;
 import static io.reticulum.link.LinkStatus.CLOSED;
@@ -39,11 +40,13 @@ final class RNSAnnounceHandler implements AnnounceHandler {
     private final AnnouncedVersionCache versions;
     private final byte[] messageMagic;
     private final Consumer<ReticulumPeer> addLinkedPeer;
+    /** Peers (destination hash, hex) not to link to for now: see {@link ReconnectPolicy#isHeldBack}. */
+    private final Predicate<String> heldBack;
 
     RNSAnnounceHandler(String aspectFilter, RNSCommon.PeerAspect aspect, int minDesiredPeers,
                        RNSPeerRegistry registry, RNSGatewayManager gateways,
                        AnnouncedVersionCache versions, byte[] messageMagic,
-                       Consumer<ReticulumPeer> addLinkedPeer) {
+                       Consumer<ReticulumPeer> addLinkedPeer, Predicate<String> heldBack) {
         this.aspectFilter = aspectFilter;
         this.aspect = aspect;
         this.minDesiredPeers = minDesiredPeers;
@@ -52,6 +55,7 @@ final class RNSAnnounceHandler implements AnnounceHandler {
         this.versions = versions;
         this.messageMagic = messageMagic;
         this.addLinkedPeer = addLinkedPeer;
+        this.heldBack = heldBack;
     }
 
     @Override
@@ -62,6 +66,12 @@ final class RNSAnnounceHandler implements AnnounceHandler {
         // computed hash (no identity component) never matches the actual destination hash,
         // so receivedAnnounce() is never called. We filter by name inside the handler instead.
         return null;
+    }
+
+    /** Path answers carry the peer's latest announce, which is how a missing version is learned. */
+    @Override
+    public Boolean receivePathResponses() {
+        return true;
     }
 
     @Override
@@ -100,7 +110,7 @@ final class RNSAnnounceHandler implements AnnounceHandler {
             announcedVersion = info.getVersion();
             // If the announce advertises a Qortal gateway, optionally dial it as a dynamic
             // backbone client interface.
-            if (info.hasGateway()) {
+            if (info.hasGateway() && !isPathResponse) {
                 gateways.maybeAddDynamicGateway(info.getGatewayHost(), info.getGatewayPort());
             }
             // Cache the announced version so incoming peers (no announce at construction) can
@@ -109,6 +119,17 @@ final class RNSAnnounceHandler implements AnnounceHandler {
                 versions.put(announcedIdentity, announcedVersion);
                 updatePeerVersions(destinationHash, announcedIdentity, announcedVersion);
             }
+        }
+
+        // A path answer is a stored announce, so it does not show that the peer is up. Creating
+        // links for known peers stays with RNSAspectRunner's reconnect pass and its backoff.
+        if (isPathResponse) {
+            return;
+        }
+
+        if (heldBack.test(encodeHexString(destinationHash))) {
+            log.debug("Not linking to {} on its announce: its links keep ending early", encodeHexString(destinationHash));
+            return;
         }
 
         // Enforce minPeerVersion: skip peers that announce a version below the configured

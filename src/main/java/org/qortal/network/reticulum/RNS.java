@@ -8,6 +8,7 @@ import io.reticulum.destination.DestinationType;
 import io.reticulum.destination.Direction;
 import io.reticulum.destination.ProofStrategy;
 import io.reticulum.identity.Identity;
+import io.reticulum.identity.IdentityKnownDestination;
 import static io.reticulum.link.LinkStatus.ACTIVE;
 import lombok.Getter;
 
@@ -176,6 +177,7 @@ public class RNS {
         this.peers = new RNSPeerLifecycle(registry, rnsWorkerPool, this::isShuttingDown,
                 this::triggerImmediateAnnounce,
                 (hashHex, aspect) -> policyFor(aspect).recordFailure(hashHex),
+                (hashHex, aspect, usefulMs) -> policyFor(aspect).linkEnded(hashHex, usefulMs),
                 announcedVersions, getMessageMagic());
         this.peerPruner = new RNSPeerPruner(
                 registry, peers::removeLinkedPeer, peers::removeIncomingPeer,
@@ -282,6 +284,8 @@ public class RNS {
         return new RNSAspectRunner(aspect, destination, minDesiredPeers, messageTaskType, store,
                 registry, policy, gatewayManager, rnsWorkerPool, this::buildAnnounceAppData,
                 (dhash, identity) -> peers.createLinkedPeerFromIdentity(dhash, identity, aspect),
+                new RNSVersionResolver(aspect, registry, announcedVersions,
+                        IdentityKnownDestination::recallAppData, dhash -> Transport.getInstance().requestPath(dhash)),
                 this::isShuttingDown, logInterfaceStatus, rnsThreadPriority);
     }
 
@@ -289,7 +293,8 @@ public class RNS {
     private void registerAnnounceHandler(String aspectFilter, RNSCommon.PeerAspect aspect, int minDesiredPeers) {
         Transport.getInstance().registerAnnounceHandler(new RNSAnnounceHandler(
                 aspectFilter, aspect, minDesiredPeers, registry, gatewayManager,
-                announcedVersions, getMessageMagic(), peers::addLinkedPeer));
+                announcedVersions, getMessageMagic(), peers::addLinkedPeer,
+                policyFor(aspect)::isHeldBack));
     }
 
     /** The rngit repository node, or null when it is not enabled or did not start. */
@@ -367,6 +372,13 @@ public class RNS {
         for (ReticulumPeer p: getImmutableLinkedPeers()) {
             log.info("shutting down peer: {}", encodeHexString(p.getDestinationHash()));
             p.shutdown();
+        }
+        // The links above are closed in the background; let their close packets go out while the
+        // interfaces are still up
+        try {
+            RNSLinkCloser.awaitClosed(1_000L);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
         log.debug("Shutdown of linkedPeers completed");
         // Shut down worker pool so its threads don't prevent JVM exit

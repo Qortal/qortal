@@ -211,6 +211,8 @@ public class ReticulumPeer implements Peer {
      * Last time we detected this peer as TOO_DIVERGENT
      */
     private Long lastTooDivergentTime;
+    /** Reported by {@link #getPeersVersionString()} until the peer's announce has been seen. */
+    static final String UNKNOWN_VERSION = "unknown";
     /**
      * Version string as reported by peer.
      */
@@ -577,18 +579,31 @@ public class ReticulumPeer implements Peer {
     }
 
     /**
-     * Closes this peer's Link without the blocking, synchronized {@link Link#teardown()} (which
-     * sends a LINKCLOSE packet under the Link monitor and can deadlock with the Reticulum receive
-     * thread — the ABBA lock inversion removed elsewhere in this class). Setting the status is a
-     * plain volatile write with no lock: the Link's watchdog thread exits on its next wake, and
-     * Transport's jobs loop then drops the CLOSED link from activeLinks/pendingLinks so it becomes
-     * GC-eligible. This stops the watchdog-thread / Link-object accumulation seen in test-14.
+     * Closes this peer's Link and tells the remote, without waiting for it: {@link Link#teardown()}
+     * takes the Link monitor and may block, so {@link RNSLinkCloser} runs it on its own threads.
+     * Once CLOSED, the Link's watchdog thread exits on its next wake, and Transport's jobs loop
+     * drops the link from activeLinks/pendingLinks so it becomes GC-eligible. This stops the
+     * watchdog-thread / Link-object accumulation seen in test-14.
      */
     public void closePeerLinkNonBlocking() {
-        var link = this.peerLink;
-        if (nonNull(link) && link.getStatus() != CLOSED) {
-            link.setStatus(CLOSED);
+        RNSLinkCloser.close(this, this.peerLink);
+    }
+
+    /**
+     * How long this peer's link was of use: from its establishment to the last packet received.
+     * Not until now, as a remote that dropped the link without telling us is only noticed when a
+     * write gives up, and a suspended computer would count as uptime.
+     *
+     * @return milliseconds, or -1 if the link was never established
+     */
+    long usefulLinkMs() {
+        long established = this.linkEstablishedTime;
+        if (established <= 0L) {
+            return -1L;
         }
+        var lastInbound = nonNull(this.peerLink) ? this.peerLink.getLastInbound() : null;
+        long end = nonNull(lastInbound) ? lastInbound.toEpochMilli() : System.currentTimeMillis();
+        return Math.max(0L, end - established);
     }
 
     public void shutdown() {
@@ -1661,12 +1676,17 @@ public class ReticulumPeer implements Peer {
         return announced > 0 ? announced : 0x600010000L; // 6.1.0
     }
 
+    /** False until this peer's version was learned from one of its announces. */
+    boolean isVersionKnown() {
+        return this.peersVersionString != null;
+    }
+
     public String getPeersVersionString() {
         // Real version comes from the peer's announce appData (QAN1), set via setPeersVersionString()
-        // from RNS.getNewPeer()/onIncomingPeerIdentified(). Falls back to the historical floor until
-        // that peer's announce has been seen. getPeersVersion() parses the same string for the
-        // numeric min-version gate.
-        return this.peersVersionString != null ? this.peersVersionString : "6.1.0";
+        // from RNS.getNewPeer()/onIncomingPeerIdentified(). Until that announce has been seen the
+        // version is reported as unknown, not as a made-up number; getPeersVersion() still uses the
+        // 6.1.0 floor for the numeric min-version gate.
+        return this.peersVersionString != null ? this.peersVersionString : UNKNOWN_VERSION;
     }
 
     public void setPeersVersion(String versionString, long version) {

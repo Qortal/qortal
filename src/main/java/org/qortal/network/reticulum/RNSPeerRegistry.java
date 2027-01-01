@@ -88,11 +88,14 @@ final class RNSPeerRegistry {
         }
     }
 
-    void removeLinked(ReticulumPeer peer) {
+    /** @return whether the peer was still tracked */
+    boolean removeLinked(ReticulumPeer peer) {
         synchronized (linkedLock) {
-            if (linked.remove(peer)) {
-                linkedSnapshot = List.copyOf(linked);
+            if (!linked.remove(peer)) {
+                return false;
             }
+            linkedSnapshot = List.copyOf(linked);
+            return true;
         }
     }
 
@@ -300,6 +303,11 @@ final class RNSPeerRegistry {
         Identity identity = peer.getServerIdentity();
         if (identity == null) return null;
         return encodeHexString(hashFromNameAndIdentity(aspectName(peer), identity));
+    }
+
+    /** The destination a remote identity uses for {@code aspect}. */
+    static byte[] destinationHash(PeerAspect aspect, Identity identity) {
+        return hashFromNameAndIdentity(aspectName(aspect), identity);
     }
 
     private static String aspectName(ReticulumPeer peer) {

@@ -37,18 +37,26 @@ final class RNSPeerLifecycle {
     private final Consumer<RNSCommon.PeerAspect> announceKick;
     /** (destinationHash hex, aspect) → that aspect's ReconnectPolicy. */
     private final BiConsumer<String, RNSCommon.PeerAspect> recordFailure;
+    private final LinkEndRecorder linkEnds;
     private final AnnouncedVersionCache versions;
     private final byte[] messageMagic;
+
+    /** Tells an aspect's ReconnectPolicy how long a link we initiated was of use. */
+    interface LinkEndRecorder {
+        /** @return how long the policy now holds back from linking to this peer again, in ms */
+        long linkEnded(String destinationHashHex, RNSCommon.PeerAspect aspect, long usefulMs);
+    }
 
     RNSPeerLifecycle(RNSPeerRegistry registry, ExecutorService workerPool,
                      BooleanSupplier shuttingDown, Consumer<RNSCommon.PeerAspect> announceKick,
                      BiConsumer<String, RNSCommon.PeerAspect> recordFailure,
-                     AnnouncedVersionCache versions, byte[] messageMagic) {
+                     LinkEndRecorder linkEnds, AnnouncedVersionCache versions, byte[] messageMagic) {
         this.registry = registry;
         this.workerPool = workerPool;
         this.shuttingDown = shuttingDown;
         this.announceKick = announceKick;
         this.recordFailure = recordFailure;
+        this.linkEnds = linkEnds;
         this.versions = versions;
         this.messageMagic = messageMagic;
     }
@@ -153,7 +161,7 @@ final class RNSPeerLifecycle {
             // watchdog thread AND stops the half-formed link from establishing on the remote as a
             // spurious incoming peer (which would itself become a duplicate the remote must prune).
             // The loser always holds its own fresh Link (distinct from the retained peer's), so
-            // closing it cannot disturb the live connection. Non-blocking volatile write only.
+            // closing it cannot disturb the live connection.
             peer.closePeerLinkNonBlocking();
             return;
         }
@@ -168,7 +176,9 @@ final class RNSPeerLifecycle {
         // it themselves, passing the exact Link they decided on (see prunePeers) — closing here
         // would both re-read a peerLink that initPeerLink() may have re-pointed at a fresh Link,
         // and close PENDING links, which triggers the expirePath() cull cascade documented below.
-        registry.removeLinked(peer);
+        if (registry.removeLinked(peer)) {   // several paths may remove the same peer: count it once
+            recordLinkEnd(peer);
+        }
         // Remove from Network's connected/handshaked lists on EVERY removal path. This was
         // previously commented out (and only some callers, e.g. prunePeers, called
         // makePeerUnavailable() explicitly first) — so removal paths that didn't, like
@@ -178,6 +188,19 @@ final class RNSPeerLifecycle {
         // makePeerUnavailable() before the call is harmless. No RNS lock is held here, so acquiring
         // Network's peer-list locks cannot deadlock.
         peer.makePeerUnavailable();
+    }
+
+    private void recordLinkEnd(ReticulumPeer peer) {
+        long usefulMs = peer.usefulLinkMs();
+        if (usefulMs < 0 || shuttingDown.getAsBoolean()) {
+            return;   // never established: RNSPeerPruner records that failure
+        }
+        String hashHex = encodeHexString(peer.getDestinationHash());
+        long heldBackMs = linkEnds.linkEnded(hashHex, peer.getPeerAspect(), usefulMs);
+        if (heldBackMs > 0) {
+            log.info("{}: link to {} lasted only {} s, again; no new link to it for {} s",
+                    peer.getPeerAspect(), hashHex, usefulMs / 1000, heldBackMs / 1000);
+        }
     }
 
     void addIncomingPeer(ReticulumPeer peer) {
@@ -209,8 +232,8 @@ final class RNSPeerLifecycle {
 
     /**
      * Closes a discarded peer's Link if — and only if — it is still ACTIVE, so its watchdog thread
-     * can exit. Plain volatile write, no lock, so it cannot deadlock with the Reticulum receive
-     * thread (the ABBA inversion avoided elsewhere in this class).
+     * can exit, and tells the remote, which otherwise goes on writing to it. Does not block: see
+     * {@link RNSLinkCloser}.
      * <p>
      * ACTIVE-only is deliberate. A PENDING link closed here would be picked up by Transport's
      * jobs() loop as a CLOSED entry in pendingLinks, which calls expirePath() and resets
@@ -221,7 +244,7 @@ final class RNSPeerLifecycle {
     private void closeIfActive(ReticulumPeer peer) {
         var link = peer.getPeerLink();
         if (nonNull(link) && link.getStatus() == ACTIVE) {
-            link.setStatus(CLOSED);
+            RNSLinkCloser.close(peer, link);
         }
     }
 

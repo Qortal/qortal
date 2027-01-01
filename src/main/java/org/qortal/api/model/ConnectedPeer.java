@@ -151,7 +151,7 @@ public class ConnectedPeer {
                 }
 
                 // Real peer version, advertised in the announce appData (QAN1) and stored on the peer
-                // (see RNS.getNewPeer / onIncomingPeerIdentified). Falls back to the "6.1.0" floor
+                // (see RNS.getNewPeer / onIncomingPeerIdentified). Reported as "unknown"
                 // until that peer's announce has been processed.
                 this.version = rnsPeer.getPeersVersionString();
 
