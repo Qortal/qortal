@@ -138,7 +138,7 @@ final class RNSPeerPruner {
                     // never reaches CLOSED. Test-17 wadin leaked 16,642 watchdog threads this
                     // way over 2 days (~340/h, RSS 34.8G) before crashing. Safe to close here
                     // because the link is ACTIVE, not PENDING — no expirePath() cull cascade.
-                    pLink.setStatus(CLOSED);
+                    RNSLinkCloser.close(p, pLink);
                     removeLinkedPeer.accept(p);
                 }
                 continue;

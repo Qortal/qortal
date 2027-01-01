@@ -579,18 +579,31 @@ public class ReticulumPeer implements Peer {
     }
 
     /**
-     * Closes this peer's Link without the blocking, synchronized {@link Link#teardown()} (which
-     * sends a LINKCLOSE packet under the Link monitor and can deadlock with the Reticulum receive
-     * thread — the ABBA lock inversion removed elsewhere in this class). Setting the status is a
-     * plain volatile write with no lock: the Link's watchdog thread exits on its next wake, and
-     * Transport's jobs loop then drops the CLOSED link from activeLinks/pendingLinks so it becomes
-     * GC-eligible. This stops the watchdog-thread / Link-object accumulation seen in test-14.
+     * Closes this peer's Link and tells the remote, without waiting for it: {@link Link#teardown()}
+     * takes the Link monitor and may block, so {@link RNSLinkCloser} runs it on its own threads.
+     * Once CLOSED, the Link's watchdog thread exits on its next wake, and Transport's jobs loop
+     * drops the link from activeLinks/pendingLinks so it becomes GC-eligible. This stops the
+     * watchdog-thread / Link-object accumulation seen in test-14.
      */
     public void closePeerLinkNonBlocking() {
-        var link = this.peerLink;
-        if (nonNull(link) && link.getStatus() != CLOSED) {
-            link.setStatus(CLOSED);
+        RNSLinkCloser.close(this, this.peerLink);
+    }
+
+    /**
+     * How long this peer's link was of use: from its establishment to the last packet received.
+     * Not until now, as a remote that dropped the link without telling us is only noticed when a
+     * write gives up, and a suspended computer would count as uptime.
+     *
+     * @return milliseconds, or -1 if the link was never established
+     */
+    long usefulLinkMs() {
+        long established = this.linkEstablishedTime;
+        if (established <= 0L) {
+            return -1L;
         }
+        var lastInbound = nonNull(this.peerLink) ? this.peerLink.getLastInbound() : null;
+        long end = nonNull(lastInbound) ? lastInbound.toEpochMilli() : System.currentTimeMillis();
+        return Math.max(0L, end - established);
     }
 
     public void shutdown() {

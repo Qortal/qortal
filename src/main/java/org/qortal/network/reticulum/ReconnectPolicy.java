@@ -26,6 +26,30 @@ final class ReconnectPolicy {
     // transient outages aren't penalised long-term.
     private static final long MAX_PENDING_FAILURE_BACKOFF_MS = 30 * 60_000L; // 30 min cap
 
+    /** A link that was of use for this long counts as a good one. */
+    static final long STABLE_LINK_MS = 5 * 60_000L;
+    /**
+     * Cap for peers whose links establish but die young. Lower than the cap above: such a peer is
+     * reachable and may be one of few, and each attempt is cheap compared to a stuck PENDING link.
+     */
+    private static final long MAX_SHORT_LINK_BACKOFF_MS = 10 * 60_000L;
+
+    /** Peers whose last link died young: how many in a row, and when the last one ended. */
+    private static final class ShortLinks {
+        final int count;
+        final long lastEndMs;
+
+        ShortLinks(int count, long lastEndMs) {
+            this.count = count;
+            this.lastEndMs = lastEndMs;
+        }
+    }
+
+    // Separate from the failure state below, which every successful connection clears: these peers
+    // do connect. Without this a peer that drops us at once was linked again every minute for
+    // hours (mainnet test-29).
+    private final Map<String, ShortLinks> shortLinks = new ConcurrentHashMap<>();
+
     private final Map<String, Long> lastFailureMs = new ConcurrentHashMap<>();
     private final Map<String, Integer> failureCount = new ConcurrentHashMap<>();
 
@@ -55,6 +79,41 @@ final class ReconnectPolicy {
         return Math.min(ms, MAX_PENDING_FAILURE_BACKOFF_MS);
     }
 
+    /**
+     * Record the end of an established link. One that lasted resets the peer; each that died young
+     * doubles the time until the next attempt. The first is let off: links also end because the
+     * remote restarts, or the network changes.
+     *
+     * @param usefulMs how long the link was of use
+     * @return how long to hold back from linking to this peer again, in ms; 0 for not at all
+     */
+    long linkEnded(String hashHex, long usefulMs) {
+        if (usefulMs >= STABLE_LINK_MS) {
+            shortLinks.remove(hashHex);
+            return 0L;
+        }
+        long now = System.currentTimeMillis();
+        return shortLinkBackoffMs(shortLinks.merge(hashHex, new ShortLinks(1, now),
+                (old, first) -> new ShortLinks(old.count + 1, now)).count);
+    }
+
+    /** {@code 0, 60s, 120s, 240s, 480s, 10min, …} for the n-th short link in a row. */
+    static long shortLinkBackoffMs(int count) {
+        if (count <= 1) return 0L;
+        return Math.min(PENDING_FAILURE_BACKOFF_MS << Math.min(count - 2, 9), MAX_SHORT_LINK_BACKOFF_MS);
+    }
+
+    /**
+     * Whether to leave this peer alone for now because its links keep dying young. Unlike
+     * {@link #isBackingOff} this also holds when the peer announces: that it is reachable was
+     * never in doubt.
+     */
+    boolean isHeldBack(String hashHex) {
+        ShortLinks links = shortLinks.get(hashHex);
+        return links != null
+                && System.currentTimeMillis() - links.lastEndMs < shortLinkBackoffMs(links.count);
+    }
+
     /** Clear failure/backoff state for a peer that has connected successfully. */
     void clear(String hashHex) {
         failureCount.remove(hashHex);
@@ -71,6 +130,7 @@ final class ReconnectPolicy {
      */
     void evictOlderThan(long ageMs) {
         long cutoff = System.currentTimeMillis() - ageMs;
+        shortLinks.values().removeIf(links -> links.lastEndMs < cutoff);
         lastFailureMs.entrySet().removeIf(entry -> {
             if (entry.getValue() >= cutoff) return false;
             failureCount.remove(entry.getKey());

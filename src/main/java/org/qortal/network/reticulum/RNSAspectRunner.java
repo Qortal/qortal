@@ -409,6 +409,8 @@ final class RNSAspectRunner {
                 // incoming connections on the remote end. (O(1) set lookup — see the
                 // precomputed activeIncomingHashes above.)
                 if (activeIncomingHashes.contains(hashHex)) continue;
+                // Skip peers whose links keep dying young (see ReconnectPolicy.linkEnded)
+                if (policy.isHeldBack(hashHex)) continue;
                 // hopsTo() is a ConcurrentHashMap.get() — no lock, always safe.
                 // DEBUG, not INFO: this and the three requestPath lines below fire once per
                 // known peer per 15s cycle — ~100 lines per cycle at 50 known peers, ~24k/h per

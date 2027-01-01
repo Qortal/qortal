@@ -107,9 +107,10 @@ class RNSPeerPrunerTest {
     }
 
     @Test
-    void removesZombieActivePeerAndClosesThatExactLink() {
+    void removesZombieActivePeerAndClosesThatExactLink() throws InterruptedException {
         ReticulumPeer peer = linkedPeer(new byte[] { 1 }, LinkStatus.ACTIVE);
-        Link link = peer.getPeerLink();
+        Link link = RNSLinkCloserTest.link(LinkStatus.ACTIVE);
+        when(peer.getPeerLink()).thenReturn(link);
         when(peer.getDeleteMe()).thenReturn(true);   // dead buffer behind a still-ACTIVE link
         registry.addLinked(peer);
 
@@ -117,7 +118,9 @@ class RNSPeerPrunerTest {
 
         assertEquals(List.of(peer), removedLinked);
         // Closing the orphan is what lets its watchdog thread exit (16,642 leaked in test-17).
-        verify(link).setStatus(LinkStatus.CLOSED);
+        RNSLinkCloser.awaitClosed(5_000L);
+        verify(link).teardown();
+        assertEquals(LinkStatus.CLOSED, link.getStatus());
     }
 
     @Test

@@ -88,11 +88,14 @@ final class RNSPeerRegistry {
         }
     }
 
-    void removeLinked(ReticulumPeer peer) {
+    /** @return whether the peer was still tracked */
+    boolean removeLinked(ReticulumPeer peer) {
         synchronized (linkedLock) {
-            if (linked.remove(peer)) {
-                linkedSnapshot = List.copyOf(linked);
+            if (!linked.remove(peer)) {
+                return false;
             }
+            linkedSnapshot = List.copyOf(linked);
+            return true;
         }
     }
 
